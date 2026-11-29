@@ -1,12 +1,13 @@
 import streamlit as st
-import sqlite3, json, os, uuid, re, html, base64, mimetypes
+import json, os, uuid, re, html, base64, mimetypes
+import psycopg2
+from psycopg2.extras import RealDictCursor
 from datetime import datetime, date
 from pathlib import Path
 from urllib.parse import urlencode
 import pandas as pd
 
 ROOT = Path(__file__).parent
-DB = ROOT / "a_square.db"
 ASSETS = ROOT / "assets"
 UPLOADS = ASSETS / "uploads"
 UPLOADS.mkdir(parents=True, exist_ok=True)
@@ -47,73 +48,79 @@ def read_asset(name, fallback):
 st.set_page_config(page_title="A SQUARE | Wear Your Identity", page_icon=str(FAVICON) if FAVICON.exists() else "🟩",
                    layout="wide", initial_sidebar_state="collapsed")
 
-# ============================ DATABASE ============================
+# ============================ DATABASE (SUPABASE POSTGRESQL) ============================
+class HybridRow(dict):
+    """Mapping row that supports both row["column"] and row[0] access."""
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+class PgCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self.rowcount = cursor.rowcount
+        self.columns = [d[0] for d in cursor.description] if cursor.description else []
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        return HybridRow(row) if row is not None else None
+
+    def fetchall(self):
+        return [HybridRow(row) for row in self._cursor.fetchall()]
+
+    def __iter__(self):
+        for row in self._cursor:
+            yield HybridRow(row)
+
+
+class PgConnection:
+    """Small compatibility wrapper for the app's existing execute/commit pattern."""
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql, params=None):
+        # Existing app SQL uses SQLite-style ? placeholders; psycopg2 uses %s.
+        sql = sql.replace("?", "%s")
+        cur = self.raw.cursor(cursor_factory=RealDictCursor)
+        cur.execute(sql, params or ())
+        return PgCursor(cur)
+
+    def commit(self):
+        self.raw.commit()
+
+    def rollback(self):
+        self.raw.rollback()
+
+    def close(self):
+        self.raw.close()
+
+
 def db():
-    con = sqlite3.connect(DB, check_same_thread=False)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA foreign_keys=ON")
-    return con
+    try:
+        database_url = st.secrets["SUPABASE_DB_URL"]
+    except Exception:
+        database_url = os.getenv("SUPABASE_DB_URL", "")
+    if not database_url:
+        raise RuntimeError(
+            "SUPABASE_DB_URL is missing. Add it to .streamlit/secrets.toml locally "
+            "or to Streamlit Community Cloud → App settings → Secrets."
+        )
+    raw = psycopg2.connect(
+        database_url,
+        sslmode="require",
+        connect_timeout=10,
+        application_name="a-square-streamlit",
+    )
+    return PgConnection(raw)
 
-def add_col(con, table, col, decl):
-    if col not in [r[1] for r in con.execute(f"PRAGMA table_info({table})")]:
-        con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
-def init_db():
-    con = db()
-    con.execute("""CREATE TABLE IF NOT EXISTS products(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, category TEXT, gender TEXT,
-        price REAL, mrp REAL, description TEXT, image TEXT, sizes TEXT, stock INTEGER,
-        color TEXT, featured INTEGER DEFAULT 0, active INTEGER DEFAULT 1)""")
-    con.execute("""CREATE TABLE IF NOT EXISTS orders(
-        id TEXT PRIMARY KEY, created_at TEXT, customer TEXT, phone TEXT, email TEXT,
-        address TEXT, items TEXT, subtotal REAL, discount REAL, shipping REAL,
-        total REAL, payment TEXT, status TEXT)""")
-    con.execute("CREATE TABLE IF NOT EXISTS subscribers(email TEXT PRIMARY KEY, created_at TEXT)")
-    for c, d in [("images", "TEXT"), ("colors", "TEXT"), ("is_new", "INTEGER DEFAULT 0"),
-                 ("is_best", "INTEGER DEFAULT 0"), ("fabric", "TEXT"), ("fit", "TEXT")]:
-        add_col(con, "products", c, d)
-    add_col(con, "orders", "payment_status", "TEXT DEFAULT 'Pending'")
-    add_col(con, "orders", "coupon", "TEXT")
-    add_col(con, "subscribers", "consent", "INTEGER DEFAULT 1")
-    con.execute("""CREATE TABLE IF NOT EXISTS carts(sid TEXT, product_id INTEGER, size TEXT, color TEXT,
-        qty INTEGER CHECK(qty>0), PRIMARY KEY(sid,product_id,size,color))""")
-    con.execute("CREATE TABLE IF NOT EXISTS wishlist(sid TEXT, product_id INTEGER, PRIMARY KEY(sid,product_id))")
-    con.execute("""CREATE TABLE IF NOT EXISTS coupons(code TEXT PRIMARY KEY, kind TEXT CHECK(kind IN('percent','fixed','freeship')),
-        value REAL, min_order REAL DEFAULT 0, max_discount REAL, starts TEXT, expires TEXT,
-        usage_limit INTEGER, used INTEGER DEFAULT 0, active INTEGER DEFAULT 1)""")
-    con.execute("""CREATE TABLE IF NOT EXISTS site_content(k TEXT PRIMARY KEY, v TEXT)""")
-    con.execute("""CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, name TEXT, phone TEXT, message TEXT)""")
-    con.execute("INSERT OR IGNORE INTO coupons(code,kind,value,min_order,max_discount,usage_limit) VALUES('SQUARE10','percent',10,499,300,1000)")
-    for k, v in {"announce": "Free shipping above ₹999  |  Use SQUARE10 for 10% off your first order",
-                 "hero_title": "YOUR STYLE. YOUR RULES.",
-                 "hero_text": "Discover everyday fashion that reflects your identity.",
-                 "hero_image": "https://images.unsplash.com/photo-1523398002811-999ca8dec234?w=1800",
-                 "contact_phone": "", "whatsapp": "", "contact_email": "", "address": "", "hours": "Mon–Sat, 10 AM – 7 PM",
-                 "instagram": "", "facebook": "",
-                 "about_story": ("A SQUARE started with a simple idea: good style should not be expensive or complicated. "
-                                 "We make everyday pieces, from tees and hoodies to shirts and bottomwear, with a clean streetwear edge so you can look sharp without overthinking it.\n\n"
-                                 "Every piece is designed to be worn on repeat: soft fabrics, honest fits and details that stay out of the way. "
-                                 "Our logo says it best. A strong shape, two colours, and a signature that is yours to wear.")}.items():
-        con.execute("INSERT OR IGNORE INTO site_content VALUES(?,?)", (k, v))
-    if con.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
-        U = "https://images.unsplash.com/"
-        s = [("A Square Essential Tee", "T-Shirts", "Unisex", 599, 999, "Premium everyday cotton tee with a clean A Square signature.", "photo-1521572163474-6864f9cf17ab", "S,M,L,XL,XXL", 40, "Black,White", 1, 1, 1),
-             ("Midnight Oversized Tee", "T-Shirts", "Men", 799, 1299, "Relaxed oversized fit made for everyday streetwear.", "photo-1503341504253-dff4815485f1", "S,M,L,XL,XXL", 30, "Black", 1, 1, 0),
-             ("Classic White Tee", "T-Shirts", "Unisex", 549, 899, "A versatile essential with a soft-touch finish.", "photo-1523381210434-271e8be1f52b", "S,M,L,XL", 35, "White", 1, 0, 1),
-             ("Urban Green Hoodie", "Hoodies", "Unisex", 1499, 2199, "A warm hoodie with a minimal urban silhouette.", "photo-1556821840-3a63f95609a7", "S,M,L,XL,XXL", 18, "Green,Black", 1, 1, 1),
-             ("Everyday Cargo Pants", "Bottomwear", "Men", 1299, 1899, "Utility-inspired cargo pants with a tapered fit.", "photo-1515886657613-9f3515b0c78f", "28,30,32,34,36", 16, "Olive", 0, 0, 1),
-             ("A Square Women Crop Tee", "T-Shirts", "Women", 649, 999, "A modern cropped silhouette for effortless styling.", "photo-1554568218-0f1715e72254", "XS,S,M,L,XL", 22, "Black", 0, 1, 0),
-             ("Street Mode Sweatshirt", "Sweatshirts", "Unisex", 1199, 1799, "A relaxed sweatshirt for everyday comfort.", "photo-1578681994506-b8f463449011", "S,M,L,XL", 20, "Grey", 0, 0, 0),
-             ("Signature Black Shirt", "Shirts", "Men", 1099, 1599, "A clean-cut shirt that moves from day to night.", "photo-1598033129183-c4f50c736f10", "S,M,L,XL", 14, "Black", 0, 0, 0)]
-        for n, c, g, p, m, d, img, sz, stk, col, f, new, best in s:
-            u = f"{U}{img}?w=900"
-            con.execute("""INSERT INTO products(name,category,gender,price,mrp,description,image,images,sizes,stock,color,colors,featured,is_new,is_best)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (n, c, g, p, m, d, u, json.dumps([u]), sz, stk, col.split(",")[0], col, f, new, best))
-    con.execute("UPDATE products SET colors=color WHERE colors IS NULL OR colors=''")
-    con.execute("UPDATE products SET images=json_array(image) WHERE images IS NULL OR images=''")
-    con.commit(); con.close()
+def read_df(sql, con):
+    cur = con.execute(sql)
+    rows = cur.fetchall()
+    return pd.DataFrame(rows, columns=cur.columns)
 
-init_db()
 
 # ============================ HELPERS ============================
 def money(v): return f"₹{v:,.0f}"
@@ -540,7 +547,7 @@ if page == "home":
         em = st.text_input("Email address"); ok = st.checkbox("I agree to receive A SQUARE marketing emails.")
         if st.form_submit_button("SUBSCRIBE"):
             if ok and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", em.strip()):
-                con = db(); con.execute("INSERT OR REPLACE INTO subscribers(email,created_at,consent) VALUES(?,?,1)", (em.strip().lower(), datetime.now().isoformat())); con.commit(); con.close()
+                con = db(); con.execute("INSERT INTO subscribers(email,created_at,consent) VALUES(?,?,1) ON CONFLICT(email) DO UPDATE SET created_at=EXCLUDED.created_at, consent=EXCLUDED.consent", (em.strip().lower(), datetime.now().isoformat())); con.commit(); con.close()
                 st.success("You're subscribed.")
             else: st.error("Enter a valid email and tick the consent box.")
 
@@ -642,7 +649,7 @@ elif page == "cart":
             if c4.button("Remove", key="r" + k):
                 con.execute("DELETE FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (SID, r["pid"], r["size"], r["color"])); con.commit(); st.rerun()
             if c4.button("Move to wishlist", key="m" + k):
-                con.execute("INSERT OR IGNORE INTO wishlist VALUES(?,?)", (SID, r["pid"]))
+                con.execute("INSERT INTO wishlist(sid,product_id) VALUES(?,?) ON CONFLICT(sid,product_id) DO NOTHING", (SID, r["pid"]))
                 con.execute("DELETE FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (SID, r["pid"], r["size"], r["color"])); con.commit(); st.rerun()
         con.close()
         code = st.text_input("Coupon code", st.session_state.get("coupon", "")).strip().upper(); st.session_state["coupon"] = code
@@ -675,7 +682,7 @@ elif page == "checkout":
         else:
             con = db(); oid = "ASQ" + datetime.now().strftime("%y%m%d") + uuid.uuid4().hex[:5].upper()
             try:
-                con.execute("BEGIN IMMEDIATE")
+                con.execute("BEGIN")
                 for r in rows:
                     if con.execute("UPDATE products SET stock=stock-? WHERE id=? AND stock>=?", (r["qty"], r["pid"], r["qty"])).rowcount == 0:
                         raise ValueError(f"{r['name']} no longer has enough stock.")
@@ -772,20 +779,49 @@ elif page == "admin":
         CATS = ["T-Shirts", "Hoodies", "Shirts", "Sweatshirts", "Bottomwear", "Jeans", "Accessories"]
         if st.session_state.get("flash"): st.success(st.session_state.pop("flash"))
 
+        def _supabase_storage():
+            try:
+                supabase_url = st.secrets["SUPABASE_URL"]
+                service_key = st.secrets["SUPABASE_SERVICE_ROLE_KEY"]
+            except Exception:
+                supabase_url = os.getenv("SUPABASE_URL", "")
+                service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+            if not supabase_url or not service_key:
+                raise RuntimeError(
+                    "Product image storage is not configured. Add SUPABASE_URL and "
+                    "SUPABASE_SERVICE_ROLE_KEY to Streamlit secrets."
+                )
+            from supabase import create_client
+            return create_client(supabase_url, service_key)
+
         def _rm_upload(path):
+            # Product images are stored in Supabase Storage. We intentionally do not
+            # delete remote files automatically because an image may be reused elsewhere.
+            if str(path or "").startswith(("http://", "https://")):
+                return
             try:
                 f = Path(path)
                 if f.is_file() and f.resolve().parent == UPLOADS.resolve(): f.unlink()
-            except OSError: pass
+            except OSError:
+                pass
 
         def _save_uploads(files):
             out = []
+            client = _supabase_storage()
+            bucket = client.storage.from_("product-images")
             for f in files or []:
-                fn = UPLOADS / f"{uuid.uuid4().hex}{Path(f.name).suffix.lower()}"
-                fn.write_bytes(f.getvalue()); out.append(str(fn))
+                suffix = Path(f.name).suffix.lower()
+                object_path = f"{uuid.uuid4().hex}{suffix}"
+                mime = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+                bucket.upload(
+                    object_path,
+                    f.getvalue(),
+                    {"content-type": mime, "cache-control": "3600", "upsert": "false"},
+                )
+                out.append(bucket.get_public_url(object_path))
             return out
 
-        st.dataframe(pd.read_sql_query(
+        st.dataframe(read_df(
             "SELECT id,name,category,gender,price,mrp,stock,featured,is_new,is_best,"
             "CASE active WHEN 1 THEN 'Visible' ELSE 'Hidden' END AS status FROM products ORDER BY id DESC", con),
             hide_index=True, use_container_width=True)
@@ -893,7 +929,7 @@ elif page == "admin":
                         con.commit(); load_catalog.clear()
                         st.session_state["flash"] = "Product published."; st.rerun()
     with t3:
-        od = pd.read_sql_query("SELECT id,created_at,customer,phone,total,payment,payment_status,status FROM orders ORDER BY rowid DESC", con)
+        od = read_df("SELECT id,created_at,customer,phone,total,payment,payment_status,status FROM orders ORDER BY to_timestamp(created_at, 'DD Mon YYYY, HH12:MI AM') DESC NULLS LAST, id DESC", con)
         st.dataframe(od, hide_index=True, use_container_width=True)
         if not od.empty:
             oid = st.selectbox("Order", od["id"].tolist())
@@ -901,12 +937,12 @@ elif page == "admin":
             ps = st.selectbox("Payment status", ["Pending", "Paid", "Failed", "Refunded", "COD Pending", "COD Collected"])
             if st.button("UPDATE ORDER"): con.execute("UPDATE orders SET status=?,payment_status=? WHERE id=?", (stt, ps, oid)); con.commit(); st.success("Updated.")
     with t4:
-        st.dataframe(pd.read_sql_query("SELECT * FROM coupons", con), hide_index=True, use_container_width=True)
+        st.dataframe(read_df("SELECT * FROM coupons", con), hide_index=True, use_container_width=True)
         with st.form("cp"):
             cc = st.text_input("Code").upper(); kd = st.selectbox("Type", ["percent", "fixed", "freeship"]); vl = st.number_input("Value", 0.0)
             mo = st.number_input("Minimum order", 0.0); mx = st.number_input("Max discount (0 = none)", 0.0); ex = st.text_input("Expiry (YYYY-MM-DD, optional)"); ul = st.number_input("Usage limit", 1, value=100)
             if st.form_submit_button("SAVE COUPON") and cc:
-                con.execute("INSERT OR REPLACE INTO coupons(code,kind,value,min_order,max_discount,expires,usage_limit,active) VALUES(?,?,?,?,?,?,?,1)", (cc, kd, vl, mo, mx or None, ex or None, ul)); con.commit(); st.success("Saved.")
+                con.execute("INSERT INTO coupons(code,kind,value,min_order,max_discount,expires,usage_limit,active) VALUES(?,?,?,?,?,?,?,1) ON CONFLICT(code) DO UPDATE SET kind=EXCLUDED.kind,value=EXCLUDED.value,min_order=EXCLUDED.min_order,max_discount=EXCLUDED.max_discount,starts=NULL,expires=EXCLUDED.expires,usage_limit=EXCLUDED.usage_limit,used=0,active=EXCLUDED.active", (cc, kd, vl, mo, mx or None, ex or None, ul)); con.commit(); st.success("Saved.")
     with t5:
         for k, lbl in [("announce", "Announcement bar"), ("hero_title", "Hero title"), ("hero_text", "Hero text"), ("hero_image", "Hero image URL")]:
             v = st.text_input(lbl, content(k), key="c" + k)
@@ -933,10 +969,10 @@ elif page == "admin":
                 else:
                     for k_, v_ in {"contact_phone": f_ph, "whatsapp": f_wa, "contact_email": f_em, "address": f_ad, "hours": f_hr,
                                    "instagram": f_ig, "facebook": f_fb, "about_story": f_st}.items():
-                        con.execute("INSERT OR REPLACE INTO site_content(k,v) VALUES(?,?)", (k_, v_.strip()))
+                        con.execute("INSERT INTO site_content(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=EXCLUDED.v", (k_, v_.strip()))
                     con.commit(); st.success("Saved. Your Contact page and footer are updated.")
         st.markdown("**Customer messages**")
-        st.dataframe(pd.read_sql_query("SELECT created_at,name,phone,message FROM messages ORDER BY id DESC", con), hide_index=True, use_container_width=True)
+        st.dataframe(read_df("SELECT created_at,name,phone,message FROM messages ORDER BY id DESC", con), hide_index=True, use_container_width=True)
     con.close()
 
 else:
