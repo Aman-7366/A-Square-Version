@@ -944,9 +944,50 @@ elif page == "admin":
             if st.form_submit_button("SAVE COUPON") and cc:
                 con.execute("INSERT INTO coupons(code,kind,value,min_order,max_discount,expires,usage_limit,active) VALUES(?,?,?,?,?,?,?,1) ON CONFLICT(code) DO UPDATE SET kind=EXCLUDED.kind,value=EXCLUDED.value,min_order=EXCLUDED.min_order,max_discount=EXCLUDED.max_discount,starts=NULL,expires=EXCLUDED.expires,usage_limit=EXCLUDED.usage_limit,used=0,active=EXCLUDED.active", (cc, kd, vl, mo, mx or None, ex or None, ul)); con.commit(); st.success("Saved.")
     with t5:
-        for k, lbl in [("announce", "Announcement bar"), ("hero_title", "Hero title"), ("hero_text", "Hero text"), ("hero_image", "Hero image URL")]:
-            v = st.text_input(lbl, content(k), key="c" + k)
-            if v != content(k): con.execute("UPDATE site_content SET v=? WHERE k=?", (v, k)); con.commit()
+        # NOTE: uses _save_uploads() defined in the Products tab above (Supabase Storage, public bucket "product-images").
+        if st.session_state.get("flash_home"):
+            st.success(st.session_state.pop("flash_home"))
+        cur_img = content("hero_image")
+        st.markdown("**Current hero image**")
+        st.markdown(f'<div class="gmain" role="img" aria-label="Current hero image" style="{bg(cur_img, "aspect-ratio:16/6;")}"></div>',
+                    unsafe_allow_html=True)
+        st.caption("Best results: a wide image around 1920×800 px with the subject on the right. Text sits on the left.")
+
+        with st.form("home_settings"):
+            h_ann = st.text_input("Announcement bar", content("announce"))
+            h_title = st.text_input("Hero title", content("hero_title"))
+            h_text = st.text_area("Hero text", content("hero_text"), height=90)
+            h_up = st.file_uploader("Upload a new hero image (jpg / png / webp, max 5 MB)", type=["jpg", "jpeg", "png", "webp"], key="hero_up")
+            h_url = st.text_input("…or paste an image URL (https)", cur_img if cur_img.startswith("http") else "",
+                                  help="Used only if you don't upload a file above.")
+            h_rm = st.checkbox("Remove the hero image (show the A SQUARE placeholder)")
+            if st.form_submit_button("SAVE HOMEPAGE", use_container_width=True):
+                new_img, err = cur_img, None
+                if h_up is not None:
+                    if h_up.size > 5_000_000:
+                        err = "The hero image must be under 5 MB."
+                    else:
+                        try:
+                            new_img = _save_uploads([h_up])[0]
+                        except Exception as e_:
+                            err = f"Could not upload the image: {e_}"
+                elif h_rm:
+                    new_img = ""
+                elif h_url.strip():
+                    if re.fullmatch(r"https://[^\s\"'<>]+", h_url.strip()):
+                        new_img = h_url.strip()
+                    else:
+                        err = "The image URL must start with https:// and contain no spaces."
+                if not h_title.strip():
+                    err = err or "Hero title cannot be empty."
+                if err:
+                    st.error(err)
+                else:
+                    for k_, v_ in {"announce": h_ann, "hero_title": h_title, "hero_text": h_text, "hero_image": new_img}.items():
+                        con.execute("INSERT INTO site_content(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=EXCLUDED.v", (k_, v_.strip()))
+                    con.commit()
+                    st.session_state["flash_home"] = "Homepage updated. Open the Home page to see it."
+                    st.rerun()
     with t6:
         st.caption("These details appear on the Contact page, the About page and the footer. Leave a field empty to hide it.")
         with st.form("contact_settings"):
