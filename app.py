@@ -6,6 +6,8 @@ from datetime import datetime, date
 from pathlib import Path
 from urllib.parse import urlencode
 import pandas as pd
+import hashlib, hmac, secrets as _secrets
+import streamlit.components.v1 as components
 
 ROOT = Path(__file__).parent
 ASSETS = ROOT / "assets"
@@ -208,6 +210,72 @@ def load_catalog(_v=0):
         p["disc"] = round((1 - p["price"] / p["mrp"]) * 100) if p["mrp"] and p["mrp"] > p["price"] else 0
     return rows
 
+# ============================ PRODUCT IMAGE SLIDER ============================
+GALLERY_TPL = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}html,body{margin:0;background:transparent;font-family:'DM Sans',Arial,sans-serif;overflow:hidden}
+#g{position:relative;width:100%}
+.stage{position:relative;border-radius:14px;border:1px solid #26332B;overflow:hidden;background:#111713;aspect-ratio:4/5}
+.track{display:flex;height:100%;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;scroll-behavior:smooth;scrollbar-width:none;-webkit-overflow-scrolling:touch;cursor:grab}
+.track::-webkit-scrollbar{display:none}
+.slide{flex:0 0 100%;height:100%;scroll-snap-align:center;scroll-snap-stop:always}
+.slide img{width:100%;height:100%;object-fit:cover;display:block;user-select:none;-webkit-user-drag:none}
+.nav{position:absolute;top:50%;transform:translateY(-50%);width:42px;height:42px;border-radius:50%;border:1px solid rgba(255,255,255,.25);background:rgba(8,11,9,.72);color:#F8FAF8;font-size:24px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;z-index:3;padding:0}
+.nav:hover{background:#27D17F;color:#05140b}.prev{left:12px}.next{right:12px}
+.cnt{position:absolute;top:12px;right:12px;background:rgba(8,11,9,.72);color:#F8FAF8;font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;z-index:3}
+.dots{position:absolute;bottom:12px;left:0;right:0;display:flex;justify-content:center;gap:6px;z-index:3}
+.dots i{width:8px;height:8px;border-radius:99px;background:rgba(255,255,255,.5);cursor:pointer;transition:all .2s}.dots i.on{background:#27D17F;width:22px}
+.thumbs{display:flex;gap:8px;margin-top:8px;overflow-x:auto;scrollbar-width:none}
+.thumbs button{flex:0 0 calc(20% - 7px);aspect-ratio:1;padding:0;border-radius:10px;border:2px solid #26332B;overflow:hidden;background:#111713;cursor:pointer;opacity:.65}
+.thumbs button.on{border-color:#27D17F;opacity:1}
+.thumbs img{width:100%;height:100%;object-fit:cover;display:block}
+.single .nav,.single .dots,.single .cnt,.single .thumbs{display:none}
+</style></head><body>
+<div id="g"><div class="stage"><div class="track" id="tr"></div>
+<button class="nav prev" id="pv" aria-label="Previous image">&#8249;</button><button class="nav next" id="nx" aria-label="Next image">&#8250;</button>
+<div class="cnt" id="cnt"></div><div class="dots" id="dots"></div></div><div class="thumbs" id="th"></div></div>
+<script>
+const imgs=__IMGS__, PH=__PH__, ALT=__ALT__, n=imgs.length;
+const g=document.getElementById('g'), tr=document.getElementById('tr'), dots=document.getElementById('dots'), th=document.getElementById('th'), cnt=document.getElementById('cnt');
+if(n<2) g.classList.add('single');
+function mk(s){const im=new Image(); im.alt=ALT; im.draggable=false; im.onerror=()=>{im.onerror=null; im.src=PH}; im.src=s; return im}
+imgs.forEach((s,i)=>{
+  const d=document.createElement('div'); d.className='slide'; d.appendChild(mk(s)); tr.appendChild(d);
+  const dt=document.createElement('i'); dt.onclick=()=>go(i); dots.appendChild(dt);
+  const b=document.createElement('button'); b.type='button'; b.setAttribute('aria-label','Show image '+(i+1)); b.appendChild(mk(s)); b.onclick=()=>go(i); th.appendChild(b);
+});
+let cur=0;
+function mark(i){cur=i;
+  [...dots.children].forEach((e,k)=>e.classList.toggle('on',k===i));
+  [...th.children].forEach((e,k)=>e.classList.toggle('on',k===i));
+  cnt.textContent=(i+1)+' / '+n;
+  const t=th.children[i]; if(t) th.scrollTo({left:t.offsetLeft-th.clientWidth/2+t.clientWidth/2,behavior:'smooth'});
+}
+function go(i){ if(i<0) i=n-1; if(i>=n) i=0; tr.scrollTo({left:i*tr.clientWidth,behavior:'smooth'}); mark(i); }
+tr.addEventListener('scroll',()=>{const i=Math.round(tr.scrollLeft/tr.clientWidth); if(i!==cur) mark(i)},{passive:true});
+document.getElementById('pv').onclick=()=>go(cur-1);
+document.getElementById('nx').onclick=()=>go(cur+1);
+document.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')go(cur-1); if(e.key==='ArrowRight')go(cur+1)});
+/* mouse drag (touch screens already swipe natively) */
+let down=false,sx=0,sl=0;
+tr.addEventListener('pointerdown',e=>{if(e.pointerType!=='mouse')return; down=true; sx=e.clientX; sl=tr.scrollLeft; tr.style.scrollBehavior='auto'; tr.style.scrollSnapType='none'; tr.style.cursor='grabbing'; tr.setPointerCapture(e.pointerId)});
+tr.addEventListener('pointermove',e=>{if(down) tr.scrollLeft=sl-(e.clientX-sx)});
+function end(e){ if(!down) return; down=false; tr.style.cursor=''; tr.style.scrollSnapType=''; tr.style.scrollBehavior='';
+  const w=tr.clientWidth, d=sx-e.clientX; let i=Math.round(sl/w); if(d>50) i++; else if(d<-50) i--; go(Math.max(0,Math.min(n-1,i))); }
+tr.addEventListener('pointerup',end); tr.addEventListener('pointercancel',end);
+/* size the iframe to its content so nothing is cut off */
+function fit(){try{ if(window.frameElement) window.frameElement.style.height=(Math.ceil(g.getBoundingClientRect().height)+2)+'px'; }catch(e){}}
+window.addEventListener('resize',()=>{fit(); tr.style.scrollBehavior='auto'; tr.scrollLeft=cur*tr.clientWidth; tr.style.scrollBehavior=''});
+if(window.ResizeObserver) new ResizeObserver(fit).observe(g);
+mark(0); fit();
+</script></body></html>"""
+
+def gallery(images):
+    srcs = [img_src(i) for i in images if i] or [PLACEHOLDER]
+    dump = lambda v: json.dumps(v).replace("</", "<\\/")
+    return GALLERY_TPL.replace("__IMGS__", dump(srcs)).replace("__PH__", dump(PLACEHOLDER)).replace("__ALT__", dump(""))
+
+
 qp = st.query_params
 if "sid" not in qp:
     qp["sid"] = uuid.uuid4().hex
@@ -216,17 +284,265 @@ SID = qp["sid"] if re.fullmatch(r"[0-9a-f]{32}", qp.get("sid", "")) else uuid.uu
 def url(**kw):
     return "?" + urlencode({"sid": SID, **{k: v for k, v in kw.items() if v not in (None, "")}})
 
+# ============================ ACCOUNTS: CUSTOMERS + ADMIN (stored in Supabase) ============================
+SESSION_DAYS, MAX_FAILS, LOCK_MIN = 7, 5, 10
+
+def _secret(name, default=""):
+    try: v = st.secrets[name]
+    except Exception: v = os.getenv(name, default)
+    return str(v or default)
+
+ADMIN_ID = _secret("ASQUARE_ADMIN_ID", "admin").strip()
+ADMIN_PW = _secret("ASQUARE_ADMIN_PASSWORD")
+
+@st.cache_resource(show_spinner=False)
+def ensure_schema():
+    """Creates the account tables in your Supabase database the first time the app runs (safe to run again)."""
+    con = db()
+    try:
+        for stmt in (
+            """CREATE TABLE IF NOT EXISTS customers(
+                id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, phone TEXT,
+                password_hash TEXT NOT NULL, created_at TEXT, last_login TEXT)""",
+            """CREATE TABLE IF NOT EXISTS auth_sessions(
+                sid TEXT NOT NULL, role TEXT NOT NULL, customer_id BIGINT, expires_at TIMESTAMPTZ NOT NULL, PRIMARY KEY(sid, role))""",
+            """CREATE TABLE IF NOT EXISTS login_attempts(k TEXT PRIMARY KEY, fails INT NOT NULL DEFAULT 0, locked_until TIMESTAMPTZ)""",
+            """CREATE TABLE IF NOT EXISTS password_resets(email TEXT PRIMARY KEY, code_hash TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
+                tries INT NOT NULL DEFAULT 0, sent_at TIMESTAMPTZ NOT NULL DEFAULT now())""",
+            "ALTER TABLE password_resets ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_id BIGINT",
+            "ALTER TABLE customers ADD COLUMN IF NOT EXISTS avatar_url TEXT",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason TEXT",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancelled_at TEXT",
+            # keep password hashes and sessions private: Supabase's public API cannot read these tables
+            "ALTER TABLE customers ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE auth_sessions ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE login_attempts ENABLE ROW LEVEL SECURITY",
+        ):
+            con.execute(stmt)
+        con.commit()
+    except Exception:
+        con.rollback(); raise
+    finally:
+        con.close()
+    return True
+
+ensure_schema()
+
+def hash_pw(pw):
+    salt, it = _secrets.token_hex(16), 240_000
+    return f"pbkdf2${it}${salt}${hashlib.pbkdf2_hmac('sha256', pw.encode(), bytes.fromhex(salt), it).hex()}"
+
+def check_pw(pw, stored):
+    try:
+        _, it, salt, dk = (stored or "").split("$")
+        return hmac.compare_digest(hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), int(it)).hex(), dk)
+    except Exception:
+        return False
+
+def is_locked(key):
+    con = db()
+    con.execute("DELETE FROM login_attempts WHERE k=? AND locked_until IS NOT NULL AND locked_until<=now()", (key,))
+    r = con.execute("SELECT 1 FROM login_attempts WHERE k=? AND locked_until>now()", (key,)).fetchone()
+    con.commit(); con.close(); return bool(r)
+
+def note_fail(key):
+    con = db()
+    con.execute("""INSERT INTO login_attempts(k,fails) VALUES(?,1) ON CONFLICT(k) DO UPDATE SET fails=login_attempts.fails+1,
+        locked_until=CASE WHEN login_attempts.fails+1>=? THEN now()+interval '%d minutes' ELSE login_attempts.locked_until END""" % LOCK_MIN, (key, MAX_FAILS))
+    con.commit(); con.close()
+
+def clear_fails(key):
+    con = db(); con.execute("DELETE FROM login_attempts WHERE k=?", (key,)); con.commit(); con.close()
+
+def start_session(role, customer_id=None):
+    con = db()
+    con.execute("DELETE FROM auth_sessions WHERE expires_at<now()")
+    con.execute("""INSERT INTO auth_sessions(sid,role,customer_id,expires_at) VALUES(?,?,?,now()+interval '%d days')
+        ON CONFLICT(sid,role) DO UPDATE SET customer_id=EXCLUDED.customer_id, expires_at=EXCLUDED.expires_at""" % SESSION_DAYS, (SID, role, customer_id))
+    con.commit(); con.close()
+
+def end_session(role):
+    con = db(); con.execute("DELETE FROM auth_sessions WHERE sid=? AND role=?", (SID, role)); con.commit(); con.close()
+
+def load_auth():
+    con = db()
+    rows = con.execute("""SELECT s.role,s.customer_id,c.name,c.email,c.phone,c.avatar_url FROM auth_sessions s
+        LEFT JOIN customers c ON c.id=s.customer_id WHERE s.sid=? AND s.expires_at>now()""", (SID,)).fetchall()
+    con.close()
+    admin, user = False, None
+    for r in rows:
+        if r["role"] == "admin": admin = True
+        elif r["role"] == "customer" and r["customer_id"] and r["email"]:
+            user = {"id": r["customer_id"], "name": r["name"], "email": r["email"], "phone": r["phone"] or "", "avatar": r["avatar_url"] or ""}
+    return admin, user
+
+IS_ADMIN, USER = load_auth()
+OWNER = f"c{USER['id']}" if USER else SID   # carts + wishlists follow the customer once logged in
+
+# ---------------- profile picture (stored in your Supabase Storage bucket) ----------------
+AVATAR_MAX = 2_000_000
+
+def _storage_bucket():
+    try:
+        sb_url, sb_key = st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_SERVICE_ROLE_KEY"]
+    except Exception:
+        sb_url, sb_key = os.getenv("SUPABASE_URL", ""), os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not sb_url or not sb_key: raise RuntimeError("Image storage is not configured.")
+    from supabase import create_client
+    return create_client(sb_url, sb_key).storage.from_("product-images")
+
+def _avatar_path(u):
+    m = re.search(r"/product-images/(avatars/[^?]+)", u or ""); return m.group(1) if m else None
+
+def _drop_avatar_file(old_url):
+    p = _avatar_path(old_url)
+    if p:
+        try: _storage_bucket().remove([p])
+        except Exception: pass
+
+def save_avatar(customer_id, f, old_url):
+    """Returns an error message, or None when the photo was saved."""
+    data, ext = f.getvalue(), Path(f.name).suffix.lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"): return "Please choose a JPG, PNG or WebP image."
+    if len(data) > AVATAR_MAX: return "The photo must be under 2 MB."
+    if not (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")): return "That file is not a valid image."
+    try:
+        bucket = _storage_bucket(); path = f"avatars/{customer_id}-{uuid.uuid4().hex}{ext}"
+        bucket.upload(path, data, {"content-type": mimetypes.guess_type(path)[0] or "image/jpeg", "cache-control": "3600", "upsert": "false"})
+        new_url = bucket.get_public_url(path)
+    except Exception:
+        return "Could not upload the photo right now. Please try again."
+    con = db(); con.execute("UPDATE customers SET avatar_url=? WHERE id=?", (new_url, customer_id)); con.commit(); con.close()
+    _drop_avatar_file(old_url); return None
+
+def remove_avatar(customer_id, old_url):
+    con = db(); con.execute("UPDATE customers SET avatar_url=NULL WHERE id=?", (customer_id,)); con.commit(); con.close()
+    _drop_avatar_file(old_url)
+
+def avatar_html(u, size=46, fs=19):
+    """Round profile picture, or the customer's initial when there is no photo."""
+    if u["avatar"]:
+        return f'<img src="{esc(u["avatar"])}" alt="" style="width:{size}px;height:{size}px;border-radius:50%;object-fit:cover;display:block">'
+    return f'<span style="width:{size}px;height:{size}px;border-radius:50%;background:#27D17F;color:#05140b;font-weight:700;font-size:{fs}px;display:flex;align-items:center;justify-content:center">{esc(u["name"][:1].upper())}</span>'
+
+
+def merge_guest_into(customer_id):
+    """Moves whatever the visitor put in their cart / wishlist before logging in into their account."""
+    owner = f"c{customer_id}"
+    con = db()
+    con.execute("""INSERT INTO carts(sid,product_id,size,color,qty) SELECT ?,product_id,size,color,qty FROM carts WHERE sid=?
+        ON CONFLICT(sid,product_id,size,color) DO UPDATE SET qty=carts.qty+EXCLUDED.qty""", (owner, SID))
+    con.execute("DELETE FROM carts WHERE sid=?", (SID,))
+    con.execute("INSERT INTO wishlist(sid,product_id) SELECT ?,product_id FROM wishlist WHERE sid=? ON CONFLICT(sid,product_id) DO NOTHING", (owner, SID))
+    con.execute("DELETE FROM wishlist WHERE sid=?", (SID,))
+    con.commit(); con.close()
+
+EMAIL_RE = r"[^@\s]+@[^@\s]+\.[^@\s]+"
+
+
+# ---------- password recovery (email code) ----------
+def smtp_ready(): return all(_secret(k) for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"))
+
+def send_mail(to, subject, body):
+    import smtplib
+    from email.message import EmailMessage
+    m = EmailMessage(); m["From"] = _secret("SMTP_FROM", _secret("SMTP_USER")); m["To"] = to; m["Subject"] = subject; m.set_content(body)
+    host, port = _secret("SMTP_HOST"), int(_secret("SMTP_PORT", "587"))
+    s = smtplib.SMTP_SSL(host, port, timeout=15) if port == 465 else smtplib.SMTP(host, port, timeout=15)
+    try:
+        if port != 465: s.starttls()
+        s.login(_secret("SMTP_USER"), _secret("SMTP_PASSWORD")); s.send_message(m)
+    finally:
+        try: s.quit()
+        except Exception: pass
+
+def _code_hash(email, code): return hashlib.sha256(f"{email}:{code}".encode()).hexdigest()
+
+def request_reset(email):
+    """Emails a 6-digit code. Always returns the same message so nobody can probe which emails have accounts."""
+    email = email.strip().lower(); generic = "If an account exists for that email, a 6-digit code has been sent. It is valid for 15 minutes."
+    if not re.fullmatch(EMAIL_RE, email): return False, "Enter a valid email address."
+    con = db()
+    if con.execute("SELECT 1 FROM password_resets WHERE email=? AND sent_at>now()-interval '60 seconds'", (email,)).fetchone():
+        con.close(); return False, "A code was just sent. Please wait a minute before asking for another."
+    c = con.execute("SELECT name FROM customers WHERE email=?", (email,)).fetchone()
+    if c:
+        code = f"{_secrets.randbelow(10**6):06d}"
+        con.execute("""INSERT INTO password_resets(email,code_hash,expires_at,tries,sent_at) VALUES(?,?,now()+interval '15 minutes',0,now())
+            ON CONFLICT(email) DO UPDATE SET code_hash=EXCLUDED.code_hash,expires_at=EXCLUDED.expires_at,tries=0,sent_at=EXCLUDED.sent_at""", (email, _code_hash(email, code)))
+        con.commit()
+        try: send_mail(email, "Your A SQUARE password reset code", f"Hi {c['name']},\n\nYour A SQUARE password reset code is {code}\nIt is valid for 15 minutes. If you did not ask for this, you can ignore this email.\n\n- A SQUARE")
+        except Exception:
+            con.close(); return False, "We could not send the email right now. Please contact us and we will reset your password for you."
+    con.close(); return True, generic
+
+def confirm_reset(email, code, pw, pw2):
+    email = email.strip().lower()
+    if len(pw) < 8: return "New password must be at least 8 characters."
+    if pw != pw2: return "The two passwords do not match."
+    con = db()
+    r = con.execute("SELECT code_hash,tries FROM password_resets WHERE email=? AND expires_at>now()", (email,)).fetchone()
+    if not r or r["tries"] >= 5: con.close(); return "This code has expired. Please request a new one."
+    if not hmac.compare_digest(_code_hash(email, code.strip()), r["code_hash"]):
+        con.execute("UPDATE password_resets SET tries=tries+1 WHERE email=?", (email,)); con.commit(); con.close(); return "Incorrect code."
+    cid = con.execute("SELECT id FROM customers WHERE email=?", (email,)).fetchone()
+    if cid:
+        con.execute("UPDATE customers SET password_hash=? WHERE id=?", (hash_pw(pw), cid["id"]))
+        con.execute("DELETE FROM auth_sessions WHERE customer_id=?", (cid["id"],))
+    con.execute("DELETE FROM password_resets WHERE email=?", (email,)); con.commit(); con.close(); clear_fails("c:" + email)
+    return None
+
+def do_login(ident, pw):
+    """Returns an error message, or None after starting a session. The caller redirects."""
+    ident = ident.strip().lower()
+    if not ident or not pw: return "Enter your email (or admin ID) and password."
+    if ADMIN_PW and ident == ADMIN_ID.lower():
+        if is_locked("admin"): return f"Too many wrong attempts. Try again in {LOCK_MIN} minutes."
+        if hmac.compare_digest(pw.encode(), ADMIN_PW.encode()):
+            clear_fails("admin"); start_session("admin"); st.session_state["_to"] = "admin"; return None
+        note_fail("admin"); return "Incorrect ID or password."
+    key = "c:" + ident
+    if is_locked(key): return f"Too many wrong attempts. Try again in {LOCK_MIN} minutes."
+    con = db(); c = con.execute("SELECT id,password_hash FROM customers WHERE email=?", (ident,)).fetchone(); con.close()
+    if c and check_pw(pw, c["password_hash"]):
+        clear_fails(key); start_session("customer", c["id"]); merge_guest_into(c["id"])
+        con = db(); con.execute("UPDATE customers SET last_login=? WHERE id=?", (datetime.now().isoformat(), c["id"])); con.commit(); con.close()
+        st.session_state["_to"] = "account"; return None
+    note_fail(key); return "Incorrect email or password."
+
+def do_signup(name, email, phone, pw, pw2):
+    email = email.strip().lower()
+    if not name.strip(): return "Enter your name."
+    if not re.fullmatch(EMAIL_RE, email): return "Enter a valid email address."
+    if phone.strip() and not re.fullmatch(r"[6-9]\d{9}", phone.strip()): return "Enter a valid 10-digit mobile number."
+    if len(pw) < 8: return "Password must be at least 8 characters."
+    if pw != pw2: return "The two passwords do not match."
+    if ADMIN_ID and email == ADMIN_ID.lower(): return "That email can't be used."
+    con = db()
+    try:
+        if con.execute("SELECT 1 FROM customers WHERE email=?", (email,)).fetchone(): con.close(); return "An account with this email already exists. Please log in."
+        cid = con.execute("INSERT INTO customers(name,email,phone,password_hash,created_at) VALUES(?,?,?,?,?) RETURNING id",
+                          (name.strip(), email, phone.strip(), hash_pw(pw), datetime.now().isoformat())).fetchone()["id"]
+        con.commit()
+    except Exception:
+        con.rollback(); con.close(); return "Could not create the account. Please try again."
+    con.close()
+    start_session("customer", cid); merge_guest_into(cid)
+    st.session_state["_to"] = "account"; return None
+
+
 def cart_rows():
     con = db()
     rows = [dict(r) for r in con.execute("""SELECT c.product_id pid,c.size,c.color,c.qty,p.name,p.price,p.mrp,p.image,p.stock,p.category
-        FROM carts c JOIN products p ON p.id=c.product_id WHERE c.sid=? AND p.active=1""", (SID,))]
+        FROM carts c JOIN products p ON p.id=c.product_id WHERE c.sid=? AND p.active=1""", (OWNER,))]
     con.close(); return rows
 
 def cart_count():
-    con = db(); n = con.execute("SELECT COALESCE(SUM(qty),0) FROM carts WHERE sid=?", (SID,)).fetchone()[0]; con.close(); return n
+    con = db(); n = con.execute("SELECT COALESCE(SUM(qty),0) FROM carts WHERE sid=?", (OWNER,)).fetchone()[0]; con.close(); return n
 
 def wish_ids():
-    con = db(); r = {x[0] for x in con.execute("SELECT product_id FROM wishlist WHERE sid=?", (SID,))}; con.close(); return r
+    con = db(); r = {x[0] for x in con.execute("SELECT product_id FROM wishlist WHERE sid=?", (OWNER,))}; con.close(); return r
 
 def apply_coupon(code, subtotal):
     if not code: return 0, False, ""
@@ -292,6 +608,7 @@ h1,h2,h3{font-family:'Space Grotesk',sans-serif!important;letter-spacing:-.5px;c
 .cartlink{display:flex;flex-direction:column;align-items:center;font-size:12px;gap:1px;color:var(--text)}
 .avatar{width:46px;height:46px;border-radius:50%;border:1px solid var(--line);background:var(--bg2);display:flex;align-items:center;justify-content:center}
 .avatar svg{width:22px;height:22px;stroke:#F8FAF8;fill:none;stroke-width:1.8}
+.avatar.on{border-color:var(--green);overflow:hidden;padding:0}
 
 /* ---- hero ---- */
 .hero{border-radius:20px;border:1px solid var(--line);min-height:380px;padding:56px 6%;display:flex;flex-direction:column;justify-content:center;background-size:cover;background-position:center;background-color:var(--bg2);margin-top:18px}
@@ -432,6 +749,25 @@ CSS += """
 .stApp [data-testid="stFileUploaderDropzone"] *{color:#D5DDD7!important}
 .stApp [data-testid="stFileUploaderDropzone"] button{background:#27D17F!important;color:#05140b!important}
 
+/* ---- my orders ---- */
+.ohd{margin:4px 0 12px}.oid{font-size:19px;font-weight:700}.odt{color:#B7C2BB;font-size:13px;margin-top:2px}
+.oban{border-radius:16px;padding:20px 22px;background:linear-gradient(100deg,#0f3a24,#16834f);margin-bottom:14px}.oban.bad{background:linear-gradient(100deg,#4a1218,#a4262f)}
+.oban b{display:block;font-size:24px;font-weight:700}.oban>span{color:#e4f6ec;font-size:14px}
+.ost{display:flex;margin-top:18px}.ostep{flex:1;text-align:center;position:relative;font-size:11px;color:#bfe3cf}
+.ostep i{display:block;width:14px;height:14px;border-radius:50%;background:#0b2a1a;border:2px solid #bfe3cf;margin:0 auto 6px;position:relative;z-index:1}
+.ostep:not(:first-child):before{content:"";position:absolute;top:6px;left:-50%;width:100%;height:2px;background:#4b8a68}
+.ostep.done i{background:#27D17F;border-color:#fff}.ostep.done:not(:first-child):before{background:#fff}.ostep.done{color:#fff;font-weight:600}
+.ocard{background:#111713;border:1px solid #26332B;border-radius:14px;padding:6px 16px;margin-bottom:6px}
+.oi{display:flex;gap:14px;align-items:center;padding:12px 0;border-bottom:1px solid #1c2720}.oi:last-child{border:0}
+.oth{width:68px;height:84px;flex:none;border-radius:10px;border:1px solid #26332B;background-size:cover;background-position:center;background-color:#16201a}
+.om{flex:1;min-width:0}.on{font-weight:600;font-size:15px}.osz{color:#B7C2BB;font-size:13px;margin-top:4px}
+.op{font-weight:700;text-align:right;white-space:nowrap}.op s{display:block;color:#77827a;font-weight:400;font-size:12px}
+.osec{font-family:'Space Grotesk';font-size:19px;font-weight:700;margin:18px 0 8px}
+.orow{display:flex;gap:12px;align-items:flex-start;padding:12px 0;border-bottom:1px solid #1c2720;font-size:14px}.orow:last-child{border:0}
+.orow b{white-space:nowrap}.orow>span:last-child{color:#B7C2BB;flex:1;word-break:break-word}.oi2{width:22px;text-align:center}
+.pr{display:flex;justify-content:space-between;padding:9px 0;font-size:14px;color:#D5DDD7}.pr.t{border-top:1px dashed #3a4a40;margin-top:4px;font-weight:700;font-size:16px;color:#F8FAF8}
+@media(max-width:600px){.ostep span{font-size:9px}.orow{flex-wrap:wrap}}
+
 /* delete button = red */
 [class*="st-key-del"] button{background:#ED3545!important;color:#fff!important}
 [class*="st-key-del"] button:hover{background:#ff5463!important}
@@ -448,10 +784,10 @@ by_id = {p["id"]: p for p in catalog}
 if "wish" in qp:
     try:
         pid = int(qp["wish"]); con = db()
-        if con.execute("SELECT 1 FROM wishlist WHERE sid=? AND product_id=?", (SID, pid)).fetchone():
-            con.execute("DELETE FROM wishlist WHERE sid=? AND product_id=?", (SID, pid))
+        if con.execute("SELECT 1 FROM wishlist WHERE sid=? AND product_id=?", (OWNER, pid)).fetchone():
+            con.execute("DELETE FROM wishlist WHERE sid=? AND product_id=?", (OWNER, pid))
         elif pid in by_id:
-            con.execute("INSERT INTO wishlist VALUES(?,?)", (SID, pid))
+            con.execute("INSERT INTO wishlist VALUES(?,?)", (OWNER, pid))
         con.commit(); con.close()
     except ValueError: pass
     del qp["wish"]
@@ -486,7 +822,7 @@ def nav(label, key, href, on):
     return f'<a target="_self" class="{"on" if on else ""}" href="{href}">{ICO[key]}{label}</a>'
 sugg = "".join(f'<option value="{esc(n)}">' for n in sorted({p["name"] for p in catalog}) + ["T-Shirts", "Hoodies", "Shirts", "Jeans", "Oversized"])
 st.markdown(f"""<div class="topbar"><div>🔥 {esc(content("announce"))}</div>
-<div class="tl"><a target="_self" href="{url(p='track')}">Track Order</a>|<a target="_self" href="{url(p='contact')}">Help</a>|<a target="_self" href="{url(p='contact')}">Contact</a></div></div>
+<div class="tl"><a target="_self" href="{url(p='account')}">{('Hi, ' + esc(USER['name'].split()[0])) if USER else 'Log in'}</a>|<a target="_self" href="{url(p='track')}">Track Order</a>|<a target="_self" href="{url(p='contact')}">Help</a>|<a target="_self" href="{url(p='contact')}">Contact</a></div></div>
 <div class="hdr"><a target="_self" href="{url(p='home')}"><img src="{logo_uri}" alt="A SQUARE"></a>
 <nav class="pnav">{nav("Home", "home", url(p="home"), page == "home")}
 <details class="dd"><summary>{ICO["shop"]}Shop{ICO["chev"]}</summary><div class="ddm">{dd}</div></details>
@@ -495,7 +831,7 @@ st.markdown(f"""<div class="topbar"><div>🔥 {esc(content("announce"))}</div>
 <input name="q" list="sugg" placeholder="Search for your style…" value="{esc(qp.get('q', ''))}" aria-label="Search"><datalist id="sugg">{sugg}</datalist></form>
 <div class="icons"><a target="_self" class="ic" href="{url(p='wishlist')}" title="Wishlist">{ICO["heart"]}<span class="badge">{len(wish_ids())}</span></a>
 <a target="_self" class="cartlink" href="{url(p='cart')}" title="Cart"><span class="ic">{ICO["cart"]}<span class="badge">{cart_count()}</span></span>Cart</a>
-<a target="_self" class="avatar" href="{url(p='account')}" title="Account">{ICO["user"]}</a></div></div>""", unsafe_allow_html=True)
+<a target="_self" class="avatar{' on' if USER else ''}" href="{url(p='account')}" title="{'My account' if USER else 'Log in / Sign up'}">{avatar_html(USER) if USER else ICO["user"]}</a></div></div>""", unsafe_allow_html=True)
 
 # ============================ COMPONENTS ============================
 def card(p, wl):
@@ -516,6 +852,94 @@ def grid(items):
 
 def section(title, sub=""):
     st.markdown(f'<div class="sec">{title}</div><div class="sub">{sub}</div>', unsafe_allow_html=True)
+
+
+# ============================ ORDER CARD ============================
+STEPS = ["Order Placed", "Confirmed", "Packed", "Shipped", "Out for Delivery", "Delivered"]
+STATUS_NOTE = {"Order Placed": "We have received your order", "Confirmed": "Your order is confirmed", "Processing": "We are getting your order ready",
+               "Packed": "Your order is packed", "Shipped": "Your order is on the way", "Out for Delivery": "Arriving today",
+               "Delivered": "Delivered. Thank you for shopping with us", "Cancelled": "This order was cancelled",
+               "Return Requested": "Your return request is being reviewed", "Returned / Refunded": "Returned / refunded"}
+
+def order_items(o):
+    its = o["items"]
+    if isinstance(its, str):
+        try: its = json.loads(its)
+        except Exception: its = []
+    return its or []
+
+def order_html(o):
+    status = o["status"] or "Order Placed"; bad = status in ("Cancelled", "Returned / Refunded")
+    idx = STEPS.index(status) if status in STEPS else (1 if status == "Processing" else -1)
+    stepper = "" if bad or idx < 0 else '<div class="ost">' + "".join(
+        f'<div class="ostep{" done" if i <= idx else ""}"><i></i><span>{s.replace("Out for Delivery", "Out for delivery").replace("Order Placed", "Placed")}</span></div>' for i, s in enumerate(STEPS)) + "</div>"
+    banner = f'<div class="oban{" bad" if bad else ""}"><b>{esc(status)}</b><span>{esc(STATUS_NOTE.get(status, ""))}</span>{stepper}</div>'
+    rows = ""
+    for it in order_items(o):
+        q = int(it.get("qty", 1) or 1); pr = float(it.get("price", 0) or 0); mr = float(it.get("mrp", 0) or 0)
+        was = f"<s>{money(mr * q)}</s>" if mr > pr else ""
+        rows += (f'<div class="oi"><div class="oth" style="{bg(it.get("image"))}"></div><div class="om"><div class="on">{esc(it.get("name", ""))}</div>'
+                 f'<div class="osz">Size {esc(it.get("size", ""))} · {esc(it.get("color", ""))} · Qty {q}</div></div><div class="op">{money(pr * q)}{was}</div></div>')
+    sub, dis, ship, tot = (float(o.get(k) or 0) for k in ("subtotal", "discount", "shipping", "total"))
+    price = (f'<div class="pr"><span>Subtotal</span><span>{money(sub)}</span></div>' + (f'<div class="pr"><span>Discount</span><span>−{money(dis)}</span></div>' if dis else "")
+             + f'<div class="pr"><span>Shipping</span><span>{"FREE" if ship == 0 else money(ship)}</span></div><div class="pr t"><span>Total</span><span>{money(tot)}</span></div>')
+    return (f'<div class="ohd"><div class="oid">Order #{esc(o["id"])}</div><div class="odt">Placed on {esc(o["created_at"])}</div></div>{banner}'
+            f'<div class="ocard">{rows}</div><div class="osec">Delivery details</div>'
+            f'<div class="ocard"><div class="orow"><span class="oi2">🏠</span><b>Address:</b><span>{esc(o["address"])}</span></div>'
+            f'<div class="orow"><span class="oi2">👤</span><b>{esc(o["customer"])}</b><span>{esc(o["phone"])}</span></div></div>'
+            f'<div class="osec">Payment</div><div class="ocard"><div class="orow"><span class="oi2">💳</span><b>Payment:</b><span>{esc(o["payment"])} · {esc(o["payment_status"])}</span></div></div>'
+            f'<div class="osec">Price details</div><div class="ocard">{price}</div>')
+
+
+# ---------------- cancel an order ----------------
+CANCELLABLE = ("Order Placed", "Confirmed", "Processing")
+CANCEL_REASONS = ["Ordered by mistake", "Found a better price", "Want to change size / colour / address", "Delivery is taking too long", "Changed my mind", "Other"]
+
+def restock(con, o):
+    """Puts the items of a cancelled order back into stock and gives the coupon use back."""
+    for it in order_items(o):
+        if it.get("pid") is not None:
+            con.execute("UPDATE products SET stock=stock+? WHERE id=?", (int(it.get("qty", 1) or 1), it["pid"]))
+    if o["coupon"] and float(o["discount"] or 0) > 0:
+        con.execute("UPDATE coupons SET used=GREATEST(used-1,0) WHERE code=?", (o["coupon"],))
+
+def cancel_order(oid, reason, customer_id=None, phone=None):
+    """Cancels an order that has not been packed yet. Returns (ok, message)."""
+    con = db()
+    try:
+        if customer_id is not None: o = con.execute("SELECT * FROM orders WHERE id=? AND customer_id=?", (oid, customer_id)).fetchone()
+        else: o = con.execute("SELECT * FROM orders WHERE id=? AND phone=?", (oid, phone)).fetchone()
+        if not o: return False, "Order not found."
+        if o["status"] not in CANCELLABLE: return False, "This order can no longer be cancelled online. Please contact us."
+        paid = o["payment_status"] == "Paid"
+        n = con.execute("""UPDATE orders SET status='Cancelled',payment_status=?,cancel_reason=?,cancelled_at=?
+            WHERE id=? AND status IN ('Order Placed','Confirmed','Processing')""",
+            ("Refund Pending" if paid else "Cancelled", reason, datetime.now().strftime("%d %b %Y, %I:%M %p"), oid)).rowcount
+        if n == 0: con.rollback(); return False, "This order can no longer be cancelled online. Please contact us."
+        restock(con, o); con.commit(); load_catalog.clear()
+        return True, "Your order has been cancelled." + (" We will refund your payment and keep you posted." if paid else " Nothing is due for this order.")
+    except Exception:
+        con.rollback(); return False, "Could not cancel the order right now. Please try again or contact us."
+    finally:
+        con.close()
+
+def cancel_ui(o, customer_id=None, phone=None):
+    st_ = o["status"]
+    if st_ in CANCELLABLE:
+        k = "cx_" + str(o["id"])
+        st.markdown("**Need to cancel this order?**")
+        reason = st.selectbox("Reason for cancelling", CANCEL_REASONS, key=k + "r")
+        sure = st.checkbox("Yes, I want to cancel this order", key=k + "c")
+        if st.button("CANCEL ORDER", disabled=not sure, key="delord_" + str(o["id"])):
+            ok, msg = cancel_order(o["id"], reason, customer_id, phone)
+            if ok: st.session_state["flash"] = msg; st.rerun()
+            else: st.error(msg)
+    elif st_ == "Cancelled":
+        st.caption("This order was cancelled" + (f" ({o['cancel_reason']})" if o.get("cancel_reason") else "") + ".")
+    elif st_ in ("Packed", "Shipped", "Out for Delivery"):
+        st.caption("This order is already packed or on its way, so it can't be cancelled online. Contact us and we will help.")
+    elif st_ == "Delivered":
+        st.caption("Need a return or exchange? You can request one within 7 days of delivery. Contact us and we will help.")
 
 # ============================ PAGES ============================
 if page == "home":
@@ -595,8 +1019,7 @@ elif page == "product":
     if not p: st.warning("This product is no longer available."); st.stop()
     l, r = st.columns([1.05, 1])
     with l:
-        thumbs = "".join(f'<i style="{bg(im)}"></i>' for im in p["images_l"][1:5])
-        st.markdown(f'<div class="gmain" role="img" aria-label="{esc(p["name"])}" style="{bg(p["images_l"][0])}"></div>' + (f'<div class="gth">{thumbs}</div>' if thumbs else ""), unsafe_allow_html=True)
+        components.html(gallery(p["images_l"]), height=700)
     with r:
         st.markdown(f"<h1 style='margin:0'>{esc(p['name'])}</h1><div class='pp' style='font-size:24px'>{money(p['price'])}<s>{money(p['mrp'])}</s><em>{p['disc']}% OFF</em></div>", unsafe_allow_html=True)
         st.write(p["description"])
@@ -618,10 +1041,10 @@ elif page == "product":
             if not size or not color: st.error("Select a size and a colour first.")
             else:
                 con = db()
-                have = con.execute("SELECT COALESCE(SUM(qty),0) FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (SID, p["id"], size, color)).fetchone()[0]
+                have = con.execute("SELECT COALESCE(SUM(qty),0) FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (OWNER, p["id"], size, color)).fetchone()[0]
                 if have + qty > p["stock"]: st.error(f"Only {p['stock']} available.")
                 else:
-                    con.execute("""INSERT INTO carts VALUES(?,?,?,?,?) ON CONFLICT(sid,product_id,size,color) DO UPDATE SET qty=qty+excluded.qty""", (SID, p["id"], size, color, int(qty)))
+                    con.execute("""INSERT INTO carts VALUES(?,?,?,?,?) ON CONFLICT(sid,product_id,size,color) DO UPDATE SET qty=carts.qty+EXCLUDED.qty""", (OWNER, p["id"], size, color, int(qty)))
                     con.commit(); con.close(); go("cart")
                 con.close()
         st.markdown(f'<a target="_self" class="cta ghost" href="{url(p="shop", wish=p["id"])}">♡ Wishlist</a>', unsafe_allow_html=True)
@@ -645,12 +1068,12 @@ elif page == "cart":
             k = f"{r['pid']}{r['size']}{r['color']}"
             nq = c3.number_input("Qty", 1, 10, min(r["qty"], 10), key="q" + k)
             if nq != r["qty"]:
-                con.execute("UPDATE carts SET qty=? WHERE sid=? AND product_id=? AND size=? AND color=?", (nq, SID, r["pid"], r["size"], r["color"])); con.commit(); st.rerun()
+                con.execute("UPDATE carts SET qty=? WHERE sid=? AND product_id=? AND size=? AND color=?", (nq, OWNER, r["pid"], r["size"], r["color"])); con.commit(); st.rerun()
             if c4.button("Remove", key="r" + k):
-                con.execute("DELETE FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (SID, r["pid"], r["size"], r["color"])); con.commit(); st.rerun()
+                con.execute("DELETE FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (OWNER, r["pid"], r["size"], r["color"])); con.commit(); st.rerun()
             if c4.button("Move to wishlist", key="m" + k):
-                con.execute("INSERT INTO wishlist(sid,product_id) VALUES(?,?) ON CONFLICT(sid,product_id) DO NOTHING", (SID, r["pid"]))
-                con.execute("DELETE FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (SID, r["pid"], r["size"], r["color"])); con.commit(); st.rerun()
+                con.execute("INSERT INTO wishlist(sid,product_id) VALUES(?,?) ON CONFLICT(sid,product_id) DO NOTHING", (OWNER, r["pid"]))
+                con.execute("DELETE FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (OWNER, r["pid"], r["size"], r["color"])); con.commit(); st.rerun()
         con.close()
         code = st.text_input("Coupon code", st.session_state.get("coupon", "")).strip().upper(); st.session_state["coupon"] = code
         sub, disc, ship, total, msg = totals(rows, code)
@@ -666,8 +1089,11 @@ elif page == "checkout":
     if not rows: st.warning("Your cart is empty."); st.stop()
     code = st.session_state.get("coupon", "")
     sub, disc, ship, total, _ = totals(rows, code)
+    if not USER:
+        st.info("Have an account? Log in to see this order later in My orders. You can also continue as a guest.")
+        st.markdown(f'<a target="_self" class="cta ghost sm" href="{url(p="account")}">LOG IN / SIGN UP</a>', unsafe_allow_html=True)
     with st.form("co"):
-        name = st.text_input("Full name *"); phone = st.text_input("Mobile number *", max_chars=10); email = st.text_input("Email")
+        name = st.text_input("Full name *", USER["name"] if USER else ""); phone = st.text_input("Mobile number *", USER["phone"] if USER else "", max_chars=10); email = st.text_input("Email", USER["email"] if USER else "")
         a1 = st.text_input("House number and street *"); a2 = st.text_input("Locality *")
         c1, c2, c3 = st.columns(3); city = c1.text_input("City *"); state = c2.text_input("State *"); pin = c3.text_input("PIN code *", max_chars=6)
         note = st.text_area("Delivery instructions")
@@ -688,10 +1114,10 @@ elif page == "checkout":
                         raise ValueError(f"{r['name']} no longer has enough stock.")
                 sub, disc, ship, total, _ = totals(rows, code)
                 if code and disc: con.execute("UPDATE coupons SET used=used+1 WHERE code=?", (code,))
-                con.execute("""INSERT INTO orders(id,created_at,customer,phone,email,address,items,subtotal,discount,shipping,total,payment,status,payment_status,coupon)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (oid, datetime.now().strftime("%d %b %Y, %I:%M %p"), name.strip(), phone, email.strip(),
-                    f"{a1}, {a2}, {city}, {state} - {pin}. {note}", json.dumps(rows), sub, disc, ship, total, "Cash on Delivery", "Order Placed", "COD Pending", code))
-                con.execute("DELETE FROM carts WHERE sid=?", (SID,)); con.commit()
+                con.execute("""INSERT INTO orders(id,created_at,customer,phone,email,address,items,subtotal,discount,shipping,total,payment,status,payment_status,coupon,customer_id)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (oid, datetime.now().strftime("%d %b %Y, %I:%M %p"), name.strip(), phone, email.strip(),
+                    f"{a1}, {a2}, {city}, {state} - {pin}. {note}", json.dumps(rows), sub, disc, ship, total, "Cash on Delivery", "Order Placed", "COD Pending", code, USER["id"] if USER else None))
+                con.execute("DELETE FROM carts WHERE sid=?", (OWNER,)); con.commit()
                 st.session_state["coupon"] = ""; load_catalog.clear(); con.close(); go("success", o=oid)
             except ValueError as e:
                 con.rollback(); con.close(); st.error(str(e))
@@ -699,13 +1125,19 @@ elif page == "checkout":
 elif page == "success":
     st.success("Order placed.")
     st.markdown(f"<h1>Thank you for choosing A SQUARE.</h1><p>Order number: <b>{esc(qp.get('o',''))}</b>. Pay cash when it arrives. Track it any time with this number and your mobile number.</p>", unsafe_allow_html=True)
+    if USER: st.markdown(f'<a target="_self" class="cta" href="{url(p="account")}">VIEW MY ORDERS</a>', unsafe_allow_html=True)
 
 elif page == "track":
     st.markdown("<h1 style='margin-top:18px'>Track your order</h1>", unsafe_allow_html=True)
+    if st.session_state.get("flash"): st.success(st.session_state.pop("flash"))
     o = st.text_input("Order number").strip().upper(); ph = st.text_input("Registered mobile number").strip()
-    if st.button("TRACK"):
-        con = db(); r = con.execute("SELECT * FROM orders WHERE id=? AND phone=?", (o, ph)).fetchone(); con.close()
-        if r: st.success(f"Status: {r['status']}  ·  Payment: {r['payment_status']}  ·  Total: {money(r['total'])}")
+    if st.button("TRACK"): st.session_state["trk"] = (o, ph)
+    trk = st.session_state.get("trk")
+    if trk:
+        con = db(); r = con.execute("SELECT * FROM orders WHERE id=? AND phone=?", trk).fetchone(); con.close()
+        if r:
+            st.markdown(order_html(r), unsafe_allow_html=True)
+            cancel_ui(r, phone=trk[1])
         else: st.error("No order matches those details.")
 
 elif page == "about":
@@ -759,18 +1191,116 @@ elif page == "contact":
         with st.expander(q_): st.write(a_)
 
 elif page == "account":
-    st.markdown("<h1 style='margin-top:18px'>Account</h1><div class='box'>Customer sign-up, saved addresses and order history arrive in Phase 2. You can already checkout as a guest and <a target='_self' href='" + url(p='track') + "'><b>track an order</b></a>.</div>", unsafe_allow_html=True)
+    if st.session_state.get("_to"): go(st.session_state.pop("_to"))
+    st.markdown("<h1 style='margin-top:18px'>My account</h1>", unsafe_allow_html=True)
+    if not USER:
+        st.caption("Log in to keep your cart, wishlist and orders safe across devices. You can still check out as a guest.")
+        tl, ts = st.tabs(["Log in", "Create account"])
+        with tl:
+            with st.form("login"):
+                li = st.text_input("Email"); lp = st.text_input("Password", type="password")
+                if st.form_submit_button("LOG IN", use_container_width=True):
+                    err = do_login(li, lp)
+                    if err: st.error(err)
+                    else: st.rerun()
+            with st.expander("Forgot password?"):
+                if not smtp_ready():
+                    _ph = content("contact_phone")
+                    st.info("Automatic reset by email is not switched on yet. Please contact us" + (f" on {_ph}" if _ph else "") + " and we will reset your password for you.")
+                elif not st.session_state.get("rs_email"):
+                    with st.form("rs1"):
+                        r_e = st.text_input("Your account email")
+                        if st.form_submit_button("SEND RESET CODE", use_container_width=True):
+                            ok, msg = request_reset(r_e)
+                            if ok: st.session_state["rs_email"] = r_e.strip().lower(); st.session_state["rs_msg"] = msg; st.rerun()
+                            else: st.error(msg)
+                else:
+                    st.success(st.session_state.get("rs_msg", "Code sent."))
+                    with st.form("rs2"):
+                        r_c = st.text_input("6-digit code", max_chars=6); r_1 = st.text_input("New password (min 8 characters)", type="password"); r_2 = st.text_input("Confirm new password", type="password")
+                        if st.form_submit_button("RESET PASSWORD", use_container_width=True):
+                            err = confirm_reset(st.session_state["rs_email"], r_c, r_1, r_2)
+                            if err: st.error(err)
+                            else:
+                                st.session_state.pop("rs_email", None); st.session_state.pop("rs_msg", None)
+                                st.success("Password updated. You can now log in with your new password.")
+                    if st.button("Use a different email", key="rs_back"): st.session_state.pop("rs_email", None); st.rerun()
+        with ts:
+            with st.form("signup"):
+                s_n = st.text_input("Full name *"); s_e = st.text_input("Email *"); s_p = st.text_input("Mobile number", max_chars=10)
+                s1 = st.text_input("Password * (min 8 characters)", type="password"); s2 = st.text_input("Confirm password *", type="password")
+                if st.form_submit_button("CREATE ACCOUNT", use_container_width=True):
+                    err = do_signup(s_n, s_e, s_p, s1, s2)
+                    if err: st.error(err)
+                    else: st.rerun()
+        st.markdown(f"<div class='sub'>Just want to follow a parcel? <a target='_self' href='{url(p='track')}'><b>Track an order</b></a>.</div>", unsafe_allow_html=True)
+    else:
+        if st.session_state.get("flash"): st.success(st.session_state.pop("flash"))
+        h1, h2 = st.columns([4, 1])
+        h1.markdown(f"<div class='box' style='display:flex;gap:16px;align-items:center'>{avatar_html(USER, 72, 30)}<div><b style='font-size:20px'>{esc(USER['name'])}</b><br>{esc(USER['email'])}{(' · ' + esc(USER['phone'])) if USER['phone'] else ''}</div></div>", unsafe_allow_html=True)
+        if h2.button("LOG OUT", use_container_width=True, key="cust_logout"):
+            end_session("customer"); go("home")
+        with st.expander("Profile photo"):
+            pic = st.file_uploader("Choose a photo (JPG, PNG or WebP, max 2 MB)", type=["jpg", "jpeg", "png", "webp"], key="av_up")
+            if pic is not None: st.image(pic.getvalue(), width=120)
+            b1, b2 = st.columns(2)
+            if b1.button("SAVE PHOTO", use_container_width=True, key="av_save", disabled=pic is None):
+                err = save_avatar(USER["id"], pic, USER["avatar"])
+                if err: st.error(err)
+                else: st.session_state["flash"] = "Profile photo updated."; st.rerun()
+            if USER["avatar"] and b2.button("REMOVE PHOTO", use_container_width=True, key="av_rm"):
+                remove_avatar(USER["id"], USER["avatar"]); st.session_state["flash"] = "Profile photo removed."; st.rerun()
+        with st.expander("Edit my details"):
+            with st.form("prof"):
+                e_n = st.text_input("Full name", USER["name"]); e_p = st.text_input("Mobile number", USER["phone"], max_chars=10)
+                if st.form_submit_button("SAVE"):
+                    if not e_n.strip(): st.error("Name cannot be empty.")
+                    elif e_p.strip() and not re.fullmatch(r"[6-9]\d{9}", e_p.strip()): st.error("Enter a valid 10-digit mobile number.")
+                    else:
+                        con = db(); con.execute("UPDATE customers SET name=?,phone=? WHERE id=?", (e_n.strip(), e_p.strip(), USER["id"])); con.commit(); con.close()
+                        st.session_state["flash"] = "Details updated."; st.rerun()
+        with st.expander("Change password"):
+            with st.form("chpw"):
+                o_pw = st.text_input("Current password", type="password"); n1 = st.text_input("New password (min 8 characters)", type="password"); n2 = st.text_input("Confirm new password", type="password")
+                if st.form_submit_button("UPDATE PASSWORD"):
+                    con = db(); cur = con.execute("SELECT password_hash FROM customers WHERE id=?", (USER["id"],)).fetchone()
+                    if not cur or not check_pw(o_pw, cur["password_hash"]): st.error("Current password is incorrect.")
+                    elif len(n1) < 8: st.error("New password must be at least 8 characters.")
+                    elif n1 != n2: st.error("The two new passwords do not match.")
+                    else:
+                        con.execute("UPDATE customers SET password_hash=? WHERE id=?", (hash_pw(n1), USER["id"])); con.commit(); st.success("Password updated.")
+                    con.close()
+        section("My orders")
+        con = db()
+        orders = con.execute("SELECT * FROM orders WHERE customer_id=? ORDER BY to_timestamp(created_at, 'DD Mon YYYY, HH12:MI AM') DESC NULLS LAST, id DESC", (USER["id"],)).fetchall()
+        con.close()
+        if not orders: st.info("No orders yet. Your next order will show up here.")
+        for i, o in enumerate(orders):
+            with st.expander(f"{o['id']}  ·  {o['created_at']}  ·  {money(o['total'])}  ·  {o['status']}", expanded=(i == 0)):
+                st.markdown(order_html(o), unsafe_allow_html=True)
+                cancel_ui(o, customer_id=USER["id"])
 
 elif page == "admin":
     st.markdown("<h1 style='margin-top:18px'>Admin</h1>", unsafe_allow_html=True)
-    secret = st.secrets.get("ASQUARE_ADMIN_PASSWORD", os.getenv("ASQUARE_ADMIN_PASSWORD", "")) if hasattr(st, "secrets") else os.getenv("ASQUARE_ADMIN_PASSWORD", "")
-    if not secret: st.error("Admin is disabled. Set ASQUARE_ADMIN_PASSWORD in Streamlit secrets or the environment."); st.stop()
-    if not st.session_state.get("is_admin"):
-        pw = st.text_input("Admin password", type="password")
-        if pw and pw == secret: st.session_state["is_admin"] = True; st.rerun()
-        elif pw: st.error("Incorrect password.")
+    if not ADMIN_PW: st.error("Admin is disabled. Set ASQUARE_ADMIN_PASSWORD (and optionally ASQUARE_ADMIN_ID) in Streamlit secrets or the environment."); st.stop()
+    if st.session_state.get("_to"): go(st.session_state.pop("_to"))
+    if not IS_ADMIN:
+        st.caption("Sign in with your admin ID and password to open the admin portal.")
+        with st.form("adm_login"):
+            a_id = st.text_input("Admin ID"); a_pw = st.text_input("Password", type="password")
+            if st.form_submit_button("SIGN IN TO ADMIN PORTAL", use_container_width=True):
+                if a_id.strip().lower() != ADMIN_ID.lower():
+                    note_fail("admin") if not is_locked("admin") else None; st.error("Incorrect ID or password.")
+                else:
+                    err = do_login(a_id, a_pw)
+                    if err: st.error(err)
+                    else: st.rerun()
         st.stop()
-    t1, t2, t3, t4, t5, t6 = st.tabs(["Overview", "Products", "Orders", "Coupons", "Homepage", "Contact & About"])
+    lo1, lo2 = st.columns([5, 1])
+    lo1.caption(f"Signed in as admin ({esc(ADMIN_ID)}).")
+    if lo2.button("LOG OUT", key="adm_logout", use_container_width=True):
+        end_session("admin"); go("home")
+    t1, t2, t3, t4, t5, t6, t7 = st.tabs(["Overview", "Products", "Orders", "Coupons", "Homepage", "Contact & About", "Customers"])
     con = db()
     with t1:
         o = con.execute("SELECT COUNT(*) n, COALESCE(SUM(total),0) s FROM orders WHERE status!='Cancelled'").fetchone()
@@ -929,13 +1459,17 @@ elif page == "admin":
                         con.commit(); load_catalog.clear()
                         st.session_state["flash"] = "Product published."; st.rerun()
     with t3:
-        od = read_df("SELECT id,created_at,customer,phone,total,payment,payment_status,status FROM orders ORDER BY to_timestamp(created_at, 'DD Mon YYYY, HH12:MI AM') DESC NULLS LAST, id DESC", con)
+        od = read_df("SELECT id,created_at,customer,phone,total,payment,payment_status,status,cancel_reason FROM orders ORDER BY to_timestamp(created_at, 'DD Mon YYYY, HH12:MI AM') DESC NULLS LAST, id DESC", con)
         st.dataframe(od, hide_index=True, use_container_width=True)
         if not od.empty:
             oid = st.selectbox("Order", od["id"].tolist())
             stt = st.selectbox("Order status", ["Order Placed", "Confirmed", "Processing", "Packed", "Shipped", "Out for Delivery", "Delivered", "Cancelled", "Return Requested", "Returned / Refunded"])
-            ps = st.selectbox("Payment status", ["Pending", "Paid", "Failed", "Refunded", "COD Pending", "COD Collected"])
-            if st.button("UPDATE ORDER"): con.execute("UPDATE orders SET status=?,payment_status=? WHERE id=?", (stt, ps, oid)); con.commit(); st.success("Updated.")
+            ps = st.selectbox("Payment status", ["Pending", "Paid", "Failed", "Refunded", "Refund Pending", "COD Pending", "COD Collected", "Cancelled"])
+            if st.button("UPDATE ORDER"):
+                prev = con.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+                con.execute("UPDATE orders SET status=?,payment_status=? WHERE id=?", (stt, ps, oid))
+                if prev and prev["status"] != "Cancelled" and stt == "Cancelled": restock(con, prev); load_catalog.clear()
+                con.commit(); st.success("Updated.")
     with t4:
         st.dataframe(read_df("SELECT * FROM coupons", con), hide_index=True, use_container_width=True)
         with st.form("cp"):
@@ -944,50 +1478,9 @@ elif page == "admin":
             if st.form_submit_button("SAVE COUPON") and cc:
                 con.execute("INSERT INTO coupons(code,kind,value,min_order,max_discount,expires,usage_limit,active) VALUES(?,?,?,?,?,?,?,1) ON CONFLICT(code) DO UPDATE SET kind=EXCLUDED.kind,value=EXCLUDED.value,min_order=EXCLUDED.min_order,max_discount=EXCLUDED.max_discount,starts=NULL,expires=EXCLUDED.expires,usage_limit=EXCLUDED.usage_limit,used=0,active=EXCLUDED.active", (cc, kd, vl, mo, mx or None, ex or None, ul)); con.commit(); st.success("Saved.")
     with t5:
-        # NOTE: uses _save_uploads() defined in the Products tab above (Supabase Storage, public bucket "product-images").
-        if st.session_state.get("flash_home"):
-            st.success(st.session_state.pop("flash_home"))
-        cur_img = content("hero_image")
-        st.markdown("**Current hero image**")
-        st.markdown(f'<div class="gmain" role="img" aria-label="Current hero image" style="{bg(cur_img, "aspect-ratio:16/6;")}"></div>',
-                    unsafe_allow_html=True)
-        st.caption("Best results: a wide image around 1920×800 px with the subject on the right. Text sits on the left.")
-
-        with st.form("home_settings"):
-            h_ann = st.text_input("Announcement bar", content("announce"))
-            h_title = st.text_input("Hero title", content("hero_title"))
-            h_text = st.text_area("Hero text", content("hero_text"), height=90)
-            h_up = st.file_uploader("Upload a new hero image (jpg / png / webp, max 5 MB)", type=["jpg", "jpeg", "png", "webp"], key="hero_up")
-            h_url = st.text_input("…or paste an image URL (https)", cur_img if cur_img.startswith("http") else "",
-                                  help="Used only if you don't upload a file above.")
-            h_rm = st.checkbox("Remove the hero image (show the A SQUARE placeholder)")
-            if st.form_submit_button("SAVE HOMEPAGE", use_container_width=True):
-                new_img, err = cur_img, None
-                if h_up is not None:
-                    if h_up.size > 5_000_000:
-                        err = "The hero image must be under 5 MB."
-                    else:
-                        try:
-                            new_img = _save_uploads([h_up])[0]
-                        except Exception as e_:
-                            err = f"Could not upload the image: {e_}"
-                elif h_rm:
-                    new_img = ""
-                elif h_url.strip():
-                    if re.fullmatch(r"https://[^\s\"'<>]+", h_url.strip()):
-                        new_img = h_url.strip()
-                    else:
-                        err = "The image URL must start with https:// and contain no spaces."
-                if not h_title.strip():
-                    err = err or "Hero title cannot be empty."
-                if err:
-                    st.error(err)
-                else:
-                    for k_, v_ in {"announce": h_ann, "hero_title": h_title, "hero_text": h_text, "hero_image": new_img}.items():
-                        con.execute("INSERT INTO site_content(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=EXCLUDED.v", (k_, v_.strip()))
-                    con.commit()
-                    st.session_state["flash_home"] = "Homepage updated. Open the Home page to see it."
-                    st.rerun()
+        for k, lbl in [("announce", "Announcement bar"), ("hero_title", "Hero title"), ("hero_text", "Hero text"), ("hero_image", "Hero image URL")]:
+            v = st.text_input(lbl, content(k), key="c" + k)
+            if v != content(k): con.execute("UPDATE site_content SET v=? WHERE k=?", (v, k)); con.commit()
     with t6:
         st.caption("These details appear on the Contact page, the About page and the footer. Leave a field empty to hide it.")
         with st.form("contact_settings"):
@@ -1014,6 +1507,21 @@ elif page == "admin":
                     con.commit(); st.success("Saved. Your Contact page and footer are updated.")
         st.markdown("**Customer messages**")
         st.dataframe(read_df("SELECT created_at,name,phone,message FROM messages ORDER BY id DESC", con), hide_index=True, use_container_width=True)
+    with t7:
+        cdf = read_df("SELECT id,name,email,phone,created_at,last_login FROM customers ORDER BY id DESC", con)
+        st.dataframe(cdf, hide_index=True, use_container_width=True)
+        if cdf.empty: st.info("No customers have signed up yet.")
+        else:
+            st.markdown("**Reset a customer's password** (for customers who cannot receive the email code)")
+            lab = {int(r.id): f"{r['name']}  ·  {r['email']}" for _, r in cdf.iterrows()}
+            cid = st.selectbox("Customer", list(lab), format_func=lambda i: lab[i], key="rc_sel")
+            tmp = st.text_input("New temporary password (min 8 characters)", type="password", key="rc_pw")
+            if st.button("RESET PASSWORD", key="rc_go"):
+                if len(tmp) < 8: st.error("Use at least 8 characters.")
+                else:
+                    con.execute("UPDATE customers SET password_hash=? WHERE id=?", (hash_pw(tmp), cid))
+                    con.execute("DELETE FROM auth_sessions WHERE customer_id=?", (cid,)); con.commit()
+                    st.success("Password reset. Share the temporary password with the customer and ask them to change it under My account → Change password.")
     con.close()
 
 else:
