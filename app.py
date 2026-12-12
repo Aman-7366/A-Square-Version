@@ -1,7 +1,9 @@
 import streamlit as st
 import json, os, uuid, re, html, base64, mimetypes
 import psycopg2
+from psycopg2 import pool as pg_pool
 from psycopg2.extras import RealDictCursor
+import time
 from datetime import datetime, date
 from pathlib import Path
 from urllib.parse import urlencode
@@ -14,6 +16,7 @@ ASSETS = ROOT / "assets"
 UPLOADS = ASSETS / "uploads"
 UPLOADS.mkdir(parents=True, exist_ok=True)
 FREE_SHIP_AT, SHIP_FEE, PAGE_SIZE = 999, 79, 12
+HOME_MAX = 12  # products per home section (4 per row, extra rows go below)
 FAVICON = ASSETS / "favicon.svg"
 
 # ---------------------------------------------------------------------------
@@ -78,9 +81,10 @@ class PgCursor:
 
 
 class PgConnection:
-    """Small compatibility wrapper for the app's existing execute/commit pattern."""
-    def __init__(self, raw):
-        self.raw = raw
+    """Small compatibility wrapper for the app's existing execute/commit pattern.
+    Connections come from a shared pool, so close() hands the connection back instead of closing it."""
+    def __init__(self, raw, pool=None):
+        self.raw, self._pool, self._done = raw, pool, False
 
     def execute(self, sql, params=None):
         # Existing app SQL uses SQLite-style ? placeholders; psycopg2 uses %s.
@@ -96,10 +100,25 @@ class PgConnection:
         self.raw.rollback()
 
     def close(self):
-        self.raw.close()
+        if self._done: return
+        self._done = True
+        if self._pool is None:
+            try: self.raw.close()
+            except Exception: pass
+            return
+        try:
+            self.raw.rollback()          # never hand back a connection with an open transaction
+            self._pool.putconn(self.raw)
+        except Exception:
+            try: self._pool.putconn(self.raw, close=True)
+            except Exception: pass
+
+    def __del__(self):                   # connections dropped by st.rerun()/st.stop() still go back to the pool
+        try: self.close()
+        except Exception: pass
 
 
-def db():
+def _db_url():
     try:
         database_url = st.secrets["SUPABASE_DB_URL"]
     except Exception:
@@ -109,13 +128,31 @@ def db():
             "SUPABASE_DB_URL is missing. Add it to .streamlit/secrets.toml locally "
             "or to Streamlit Community Cloud → App settings → Secrets."
         )
-    raw = psycopg2.connect(
-        database_url,
-        sslmode="require",
-        connect_timeout=10,
-        application_name="a-square-streamlit",
-    )
-    return PgConnection(raw)
+    return database_url
+
+_PG_OPTS = dict(sslmode="require", connect_timeout=10, application_name="a-square-streamlit",
+                keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
+
+@st.cache_resource(show_spinner=False)
+def _get_pool(database_url):
+    return pg_pool.ThreadedConnectionPool(1, 20, database_url, **_PG_OPTS)
+
+def db():
+    database_url = _db_url()
+    pl = _get_pool(database_url)
+    for _ in range(3):
+        try:
+            raw = pl.getconn()
+        except pg_pool.PoolError:        # pool is full: use a one-off connection instead of waiting
+            return PgConnection(psycopg2.connect(database_url, **_PG_OPTS))
+        try:                             # drop connections the server closed while idle
+            if raw.closed: raise psycopg2.InterfaceError("closed")
+            cur = raw.cursor(); cur.execute("SELECT 1"); cur.close(); raw.rollback()
+            return PgConnection(raw, pl)
+        except Exception:
+            try: pl.putconn(raw, close=True)
+            except Exception: pass
+    return PgConnection(psycopg2.connect(database_url, **_PG_OPTS))
 
 
 def read_df(sql, con):
@@ -156,9 +193,18 @@ def cat_image(cat, default):
         if f.is_file(): return str(f)
     return default
 
-def content(k):
-    con = db(); r = con.execute("SELECT v FROM site_content WHERE k=?", (k,)).fetchone(); con.close()
-    return r["v"] if r else ""
+@st.cache_data(ttl=30, show_spinner=False)
+def _content_all():
+    con = db(); rows = con.execute("SELECT k,v FROM site_content").fetchall(); con.close()
+    return {r["k"]: r["v"] for r in rows}
+
+def content(k): return _content_all().get(k, "") or ""
+
+def once(key, ttl=8):
+    """True the first time in `ttl` seconds. Stops double-clicks and repeated submits from running an action twice."""
+    now = time.time()
+    if now - st.session_state.get(key, 0) < ttl: return False
+    st.session_state[key] = now; return True
 
 def digits(s): return re.sub(r"\D", "", s or "")
 
@@ -648,9 +694,9 @@ h1,h2,h3{font-family:'Space Grotesk',sans-serif!important;letter-spacing:-.5px;c
 .trust .ti{font-size:30px;color:var(--green)}.trust b{display:block;font-size:15px}.trust span{color:var(--muted);font-size:13px}
 
 /* ---- product cards ---- */
-.pgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
-.pcard{background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:10px;position:relative}
-.pcard .im{display:block;aspect-ratio:4/5;overflow:hidden;border-radius:10px;background:#16201a}
+.pgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;align-items:start}
+.pcard{background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:10px;position:relative;min-width:0;overflow:hidden}
+.pcard .im{display:block;width:100%;aspect-ratio:4/5;overflow:hidden;border-radius:10px;background:#16201a}
 .pcard .ph{display:block;width:100%;height:100%;background-size:cover;background-position:center;transition:transform .3s}
 .pcard:hover .ph{transform:scale(1.03)}
 .pcard .w{position:absolute;top:18px;right:18px;width:34px;height:34px;border-radius:50%;background:rgba(8,11,9,.8);display:flex;align-items:center;justify-content:center;font-size:17px}
@@ -659,8 +705,8 @@ h1,h2,h3{font-family:'Space Grotesk',sans-serif!important;letter-spacing:-.5px;c
 .pcard .b{position:absolute;top:18px;left:18px;display:flex;flex-direction:column;gap:4px}
 .pill{font-size:10px;font-weight:700;padding:3px 8px;border-radius:5px;background:var(--green);color:#05140b;width:fit-content}
 .pill.r{background:var(--red);color:#fff}
-.pn{font-weight:600;margin-top:10px;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pm{color:var(--muted);font-size:12px;margin-top:3px}
+.pn{font-weight:600;margin-top:10px;font-size:15px;line-height:1.35;min-height:2.7em;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.pm{color:var(--muted);font-size:12px;margin-top:3px;overflow-wrap:anywhere}
 .pp{margin-top:6px;font-weight:700}.pp s{color:#77827a;font-weight:400;font-size:12px;margin-left:6px}.pp em{color:var(--green);font-style:normal;font-size:12px;margin-left:6px}
 .oos{color:var(--red);font-size:12px;font-weight:600}
 
@@ -707,8 +753,8 @@ input,textarea,[data-baseweb="select"]>div{background-color:var(--bg2)!important
 @media(max-width:600px){.vals{grid-template-columns:1fr}}
 .ship{height:8px;background:var(--line);border-radius:9px;overflow:hidden;margin:6px 0}.ship i{display:block;height:100%;background:var(--green)}
 
-@media(max-width:900px){.pnav{order:5;width:100%;overflow-x:auto}.catgrid{grid-template-columns:repeat(3,1fr)}.pgrid{grid-template-columns:repeat(3,1fr)}.trust{grid-template-columns:repeat(2,1fr);row-gap:18px}.trust>div:nth-child(3){border:0}}
-@media(max-width:600px){.catgrid{grid-template-columns:repeat(2,1fr);gap:12px}.pgrid{grid-template-columns:repeat(2,1fr);gap:10px}.cat .cap{font-size:14px;gap:8px}.cat .ci{width:34px;height:34px;font-size:15px}.cat .ch{display:none}.hero{padding:36px 6%;min-height:300px}.hdr>a>img{height:44px}}
+@media(max-width:900px){.pnav{order:5;width:100%;overflow-x:auto}.catgrid{grid-template-columns:repeat(3,1fr)}.pgrid{grid-template-columns:repeat(3,minmax(0,1fr))}.trust{grid-template-columns:repeat(2,1fr);row-gap:18px}.trust>div:nth-child(3){border:0}}
+@media(max-width:600px){.catgrid{grid-template-columns:repeat(2,1fr);gap:12px}.pgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.cat .cap{font-size:14px;gap:8px}.cat .ci{width:34px;height:34px;font-size:15px}.cat .ch{display:none}.hero{padding:36px 6%;min-height:300px}.hdr>a>img{height:44px}}
 """
 CSS += """
 /* ===== READABILITY FIXES ===== */
@@ -815,23 +861,117 @@ ICO = {
     "cart": I('<path d="M2 3h3l2.500 12h11L21 7H6"/><circle cx="9" cy="20" r="1.500"/><circle cx="18" cy="20" r="1.500"/>'),
     "user": I('<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.400 3.600-7 8-7s8 2.600 8 7"/>'),
 }
-SHOP_LINKS = [("Men", {"g": "Men"}), ("Women", {"g": "Women"}), ("Unisex", {"g": "Unisex"}), ("Accessories", {"cat": "Accessories"}),
+SHOP_LINKS = [("Men", {"g": "Men"}), ("Women", {"g": "Women"}), ("Unisex", {"g": "Unisex"}), ("Accessories", {"cat": "Accessories"}), ("Activewear", {"cat": "Activewear"}),
               ("New Arrivals", {"new": 1}), ("Best Sellers", {"best": 1}), ("Sale", {"sale": 1}), ("All products", {})]
 dd = "".join(f'<a target="_self" href="{url(p="shop", **kw)}">{l}</a>' for l, kw in SHOP_LINKS)
 def nav(label, key, href, on):
     return f'<a target="_self" class="{"on" if on else ""}" href="{href}">{ICO[key]}{label}</a>'
-sugg = "".join(f'<option value="{esc(n)}">' for n in sorted({p["name"] for p in catalog}) + ["T-Shirts", "Hoodies", "Shirts", "Jeans", "Oversized"])
 st.markdown(f"""<div class="topbar"><div>🔥 {esc(content("announce"))}</div>
-<div class="tl"><a target="_self" href="{url(p='account')}">{('Hi, ' + esc(USER['name'].split()[0])) if USER else 'Log in'}</a>|<a target="_self" href="{url(p='track')}">Track Order</a>|<a target="_self" href="{url(p='contact')}">Help</a>|<a target="_self" href="{url(p='contact')}">Contact</a></div></div>
+<div class="tl"><a target="_self" href="{url(p='track')}">Track Order</a>|<a target="_self" href="{url(p='contact')}">Help</a>|<a target="_self" href="{url(p='contact')}">Contact</a></div></div>
 <div class="hdr"><a target="_self" href="{url(p='home')}"><img src="{logo_uri}" alt="A SQUARE"></a>
 <nav class="pnav">{nav("Home", "home", url(p="home"), page == "home")}
 <details class="dd"><summary>{ICO["shop"]}Shop{ICO["chev"]}</summary><div class="ddm">{dd}</div></details>
 {nav("Offers", "offers", url(p="shop", sale=1), False)}{nav("About", "about", url(p="about"), page == "about")}{nav("Contact", "contact", url(p="contact"), page == "contact")}</nav>
 <form method="get" target="_self"><input type="hidden" name="sid" value="{SID}"><input type="hidden" name="p" value="shop">
-<input name="q" list="sugg" placeholder="Search for your style…" value="{esc(qp.get('q', ''))}" aria-label="Search"><datalist id="sugg">{sugg}</datalist></form>
+<input name="q" type="text" autocomplete="off" placeholder="Search for your style…" aria-label="Search"></form>
 <div class="icons"><a target="_self" class="ic" href="{url(p='wishlist')}" title="Wishlist">{ICO["heart"]}<span class="badge">{len(wish_ids())}</span></a>
-<a target="_self" class="cartlink" href="{url(p='cart')}" title="Cart"><span class="ic">{ICO["cart"]}<span class="badge">{cart_count()}</span></span>Cart</a>
+<a target="_self" class="cartlink" href="{url(p='cart')}" title="Cart" aria-label="Cart"><span class="ic">{ICO["cart"]}<span class="badge">{cart_count()}</span></span></a>
 <a target="_self" class="avatar{' on' if USER else ''}" href="{url(p='account')}" title="{'My account' if USER else 'Log in / Sign up'}">{avatar_html(USER) if USER else ICO["user"]}</a></div></div>""", unsafe_allow_html=True)
+
+# ---- live search suggestions: only appear after typing, only for names containing the text ----
+SEARCH_JS = r"""<script>
+function sqMain(){
+  var box=null, items=[], active=-1, inp=null;
+  function css(el,o){for(var k in o){el.style[k]=o[k];}}
+  function norm(s){return (s||"").toLowerCase();}
+  function find(q){
+    var words=norm(q).split(/\s+/).filter(Boolean);
+    if(!words.length){return [];}
+    return (window.__sqProducts||[]).filter(function(p){
+      var n=norm(p.name);
+      return words.every(function(w){return n.indexOf(w)>-1;});
+    }).slice(0,6);
+  }
+  function openUrl(p){
+    var s=inp&&inp.form?inp.form.querySelector("input[name=sid]"):null;
+    location.href="?sid="+encodeURIComponent(s?s.value:"")+"&p=product&id="+encodeURIComponent(p.id);
+  }
+  function place(){
+    if(!box||!inp){return;}
+    var r=inp.getBoundingClientRect();
+    css(box,{left:r.left+"px",top:(r.bottom+6)+"px",width:r.width+"px"});
+  }
+  function hide(){items=[];active=-1;if(box){box.style.display="none";}}
+  function paint(){
+    if(!box){return;}
+    for(var i=0;i<box.children.length;i++){
+      box.children[i].style.background=(i===active)?"#0f3a24":"transparent";
+    }
+  }
+  function render(){
+    if(!box){
+      box=document.createElement("div");
+      css(box,{position:"fixed",zIndex:"999999",background:"var(--bg2,#0f1a15)",border:"1px solid var(--line,#1f3a2d)",borderRadius:"16px",padding:"6px",boxShadow:"0 12px 30px rgba(0,0,0,.45)",display:"none"});
+      document.body.appendChild(box);
+    }
+    box.innerHTML="";
+    if(!items.length){box.style.display="none";return;}
+    items.forEach(function(p,i){
+      var d=document.createElement("div");
+      d.textContent=p.name;
+      css(d,{padding:"10px 14px",borderRadius:"10px",cursor:"pointer",color:"var(--text,#fff)",fontSize:"14px"});
+      d.addEventListener("mousedown",function(e){e.preventDefault();openUrl(p);});
+      d.addEventListener("mouseenter",function(){active=i;paint();});
+      box.appendChild(d);
+    });
+    place();box.style.display="block";paint();
+  }
+  function bind(){
+    var el=document.querySelector(".hdr input[name=q]");
+    if(!el||el.__sq){return;}
+    el.__sq=true;inp=el;
+    if(!el.value&&window.__sqQ){el.value=window.__sqQ;}
+    el.setAttribute("autocomplete","off");el.removeAttribute("list");
+    el.addEventListener("input",function(){inp=el;items=find(el.value);active=-1;render();});
+    el.addEventListener("keydown",function(e){
+      if(e.key==="ArrowDown"&&items.length){e.preventDefault();active=(active+1)%items.length;paint();}
+      else if(e.key==="ArrowUp"&&items.length){e.preventDefault();active=active<=0?items.length-1:active-1;paint();}
+      else if(e.key==="Escape"){hide();}
+      else if(e.key==="Enter"){
+        inp=el;
+        var q=norm(el.value).trim();
+        if(!q){return;}
+        var m=find(el.value), pick=null;
+        if(active>=0&&items[active]){pick=items[active];}
+        else{
+          var exact=m.filter(function(x){return norm(x.name)===q;});
+          pick=exact.length?exact[0]:(m.length===1?m[0]:null);
+        }
+        if(pick){e.preventDefault();openUrl(pick);}
+      }
+    });
+    el.addEventListener("blur",function(){setTimeout(hide,150);});
+  }
+  document.addEventListener("scroll",place,true);
+  window.addEventListener("resize",place);
+  setInterval(bind,400);bind();
+}
+(function(){
+  try{
+    var P=window.parent;
+    P.__sqProducts=__PRODUCTS__;
+    P.__sqQ=__QUERY__;
+    if(P.__sqInit){return;}
+    P.__sqInit=true;
+    var s=P.document.createElement("script");
+    s.textContent="("+sqMain.toString()+")();";
+    P.document.head.appendChild(s);
+  }catch(e){}
+})();
+</script>"""
+_sq_data = json.dumps([{"id": p["id"], "name": p["name"]} for p in catalog]).replace("</", "<\\/")
+_sq_q = json.dumps(qp.get("q", "")).replace("</", "<\\/")
+components.html(SEARCH_JS.replace("__PRODUCTS__", _sq_data).replace("__QUERY__", _sq_q), height=0)
 
 # ============================ COMPONENTS ============================
 def card(p, wl):
@@ -948,7 +1088,8 @@ if page == "home":
 <a target="_self" class="cta" href="{url(p='shop')}">EXPLORE COLLECTION</a></div>""", unsafe_allow_html=True)
     U = "https://images.unsplash.com/"
     cats = [("T-Shirts", "photo-1521572163474-6864f9cf17ab", "👕"), ("Hoodies", "photo-1556821840-3a63f95609a7", "🧥"), ("Shirts", "photo-1598033129183-c4f50c736f10", "👔"),
-            ("Bottomwear", "photo-1515886657613-9f3515b0c78f", "👖"), ("Jeans", "photo-1542272604-787c3835535d", "👖"), ("Accessories", "photo-1553062407-98eeb64c6a62", "🎒")]
+            ("Bottomwear", "photo-1515886657613-9f3515b0c78f", "👖"), ("Jeans", "photo-1542272604-787c3835535d", "👖"), ("Accessories", "photo-1553062407-98eeb64c6a62", "🎒"),
+            ("Activewear", "photo-1534438327276-14e5300c3a48", "🏋️")]
     pills = f'<a target="_self" class="on" href="{url(p="shop")}">All</a>' + "".join(f'<a target="_self" href="{url(p="shop", cat=c)}">{c}</a>' for c, _, _ in cats)
     tiles = "".join(
         f'<a target="_self" class="cat" href="{url(p="shop", cat=c)}"><div class="bgimg" role="img" aria-label="{c}" style="{bg(cat_image(c, f"{U}{i}?w=600&h=700&fit=crop"))}"></div>'
@@ -959,9 +1100,9 @@ if page == "home":
 <div><span class="ti">🛡</span><p style="margin:0"><b>Secure Payments</b><span>UPI + COD</span></p></div>
 <div><span class="ti">↩</span><p style="margin:0"><b>Easy Returns</b><span>Within 7 Days</span></p></div>
 <div><span class="ti">🎧</span><p style="margin:0"><b>24/7 Support</b><span>We're Here to Help</span></p></div></div>""", unsafe_allow_html=True)
-    section("Trending now", "The pieces everyone will be talking about."); grid([p for p in catalog if p["featured"]][:4])
-    section("New arrivals"); grid([p for p in catalog if p["is_new"]][:4])
-    section("Best sellers"); grid([p for p in catalog if p["is_best"]][:4])
+    section("Trending now", "The pieces everyone will be talking about."); grid([p for p in catalog if p["featured"]][:HOME_MAX])
+    section("New arrivals"); grid([p for p in catalog if p["is_new"]][:HOME_MAX])
+    section("Best sellers"); grid([p for p in catalog if p["is_best"]][:HOME_MAX])
     section("Exclusive offers", "Coupons apply automatically at checkout when you enter the code.")
     st.markdown(f"<div class='box'><b>SQUARE10</b> &nbsp;10% off orders above ₹499 (max ₹300). Free shipping above {money(FREE_SHIP_AT)}.</div>", unsafe_allow_html=True)
     section("Brand story")
@@ -977,7 +1118,7 @@ if page == "home":
 
 elif page == "shop":
     st.markdown("<h1 style='margin-top:18px'>Shop</h1>", unsafe_allow_html=True)
-    cats = sorted({p["category"] for p in catalog} | {"Accessories", "Jeans"})
+    cats = sorted({p["category"] for p in catalog} | {"Accessories", "Jeans", "Activewear"})
     sizes = sorted({s for p in catalog for s in p["sizes_l"]}); colors = sorted({c for p in catalog for c in p["colors_l"]})
     with st.expander("Filters & sorting", expanded=False):
         a, b, c = st.columns(3)
@@ -1039,6 +1180,7 @@ elif page == "product":
         st.caption(f"{'In stock' if p['stock'] > 0 else 'Out of stock'}  ·  Delivery in 4–7 days  ·  Easy returns and exchanges")
         if st.button("ADD TO CART", use_container_width=True, disabled=p["stock"] <= 0):
             if not size or not color: st.error("Select a size and a colour first.")
+            elif not once(f"add_{p['id']}_{size}_{color}", 5): go("cart")
             else:
                 con = db()
                 have = con.execute("SELECT COALESCE(SUM(qty),0) FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (OWNER, p["id"], size, color)).fetchone()[0]
@@ -1105,6 +1247,8 @@ elif page == "checkout":
             st.error("Enter your name, a valid 10-digit mobile number, a 6-digit PIN code and the full address.")
         elif pay.startswith("UPI"):
             st.warning("Online payment is not connected yet. Choose Cash on Delivery for now.")
+        elif not once("place_order", 10):
+            st.info("Your order is being placed. Please wait a moment.")
         else:
             con = db(); oid = "ASQ" + datetime.now().strftime("%y%m%d") + uuid.uuid4().hex[:5].upper()
             try:
@@ -1120,7 +1264,7 @@ elif page == "checkout":
                 con.execute("DELETE FROM carts WHERE sid=?", (OWNER,)); con.commit()
                 st.session_state["coupon"] = ""; load_catalog.clear(); con.close(); go("success", o=oid)
             except ValueError as e:
-                con.rollback(); con.close(); st.error(str(e))
+                con.rollback(); con.close(); st.session_state.pop("place_order", None); st.error(str(e))
 
 elif page == "success":
     st.success("Order placed.")
@@ -1192,6 +1336,7 @@ elif page == "contact":
 
 elif page == "account":
     if st.session_state.get("_to"): go(st.session_state.pop("_to"))
+    if IS_ADMIN and not USER: go("admin")
     st.markdown("<h1 style='margin-top:18px'>My account</h1>", unsafe_allow_html=True)
     if not USER:
         st.caption("Log in to keep your cart, wishlist and orders safe across devices. You can still check out as a guest.")
@@ -1284,18 +1429,7 @@ elif page == "admin":
     st.markdown("<h1 style='margin-top:18px'>Admin</h1>", unsafe_allow_html=True)
     if not ADMIN_PW: st.error("Admin is disabled. Set ASQUARE_ADMIN_PASSWORD (and optionally ASQUARE_ADMIN_ID) in Streamlit secrets or the environment."); st.stop()
     if st.session_state.get("_to"): go(st.session_state.pop("_to"))
-    if not IS_ADMIN:
-        st.caption("Sign in with your admin ID and password to open the admin portal.")
-        with st.form("adm_login"):
-            a_id = st.text_input("Admin ID"); a_pw = st.text_input("Password", type="password")
-            if st.form_submit_button("SIGN IN TO ADMIN PORTAL", use_container_width=True):
-                if a_id.strip().lower() != ADMIN_ID.lower():
-                    note_fail("admin") if not is_locked("admin") else None; st.error("Incorrect ID or password.")
-                else:
-                    err = do_login(a_id, a_pw)
-                    if err: st.error(err)
-                    else: st.rerun()
-        st.stop()
+    if not IS_ADMIN: go("account")   # single login: the admin signs in on the normal login page
     lo1, lo2 = st.columns([5, 1])
     lo1.caption(f"Signed in as admin ({esc(ADMIN_ID)}).")
     if lo2.button("LOG OUT", key="adm_logout", use_container_width=True):
@@ -1306,7 +1440,7 @@ elif page == "admin":
         o = con.execute("SELECT COUNT(*) n, COALESCE(SUM(total),0) s FROM orders WHERE status!='Cancelled'").fetchone()
         a, b, c = st.columns(3); a.metric("Orders", o["n"]); b.metric("Revenue", money(o["s"])); c.metric("Low stock (<8)", con.execute("SELECT COUNT(*) FROM products WHERE stock<8 AND active=1").fetchone()[0])
     with t2:
-        CATS = ["T-Shirts", "Hoodies", "Shirts", "Sweatshirts", "Bottomwear", "Jeans", "Accessories"]
+        CATS = ["T-Shirts", "Hoodies", "Shirts", "Sweatshirts", "Bottomwear", "Jeans", "Accessories", "Activewear"]
         if st.session_state.get("flash"): st.success(st.session_state.pop("flash"))
 
         def _supabase_storage():
@@ -1451,6 +1585,7 @@ elif page == "admin":
                     elif mr < pr: st.error("MRP cannot be lower than the selling price.")
                     elif not ims: st.error("Add at least one image.")
                     elif any(f.size > 5_000_000 for f in ims): st.error("Each image must be under 5 MB.")
+                    elif not once("np_publish", 10): st.info("Already published. Please wait a moment.")
                     else:
                         paths = _save_uploads(ims)
                         con.execute("""INSERT INTO products(name,category,gender,price,mrp,description,image,images,sizes,stock,color,colors,featured,is_new,is_best)
@@ -1480,7 +1615,7 @@ elif page == "admin":
     with t5:
         for k, lbl in [("announce", "Announcement bar"), ("hero_title", "Hero title"), ("hero_text", "Hero text"), ("hero_image", "Hero image URL")]:
             v = st.text_input(lbl, content(k), key="c" + k)
-            if v != content(k): con.execute("UPDATE site_content SET v=? WHERE k=?", (v, k)); con.commit()
+            if v != content(k): con.execute("UPDATE site_content SET v=? WHERE k=?", (v, k)); con.commit(); _content_all.clear()
     with t6:
         st.caption("These details appear on the Contact page, the About page and the footer. Leave a field empty to hide it.")
         with st.form("contact_settings"):
@@ -1504,7 +1639,7 @@ elif page == "admin":
                     for k_, v_ in {"contact_phone": f_ph, "whatsapp": f_wa, "contact_email": f_em, "address": f_ad, "hours": f_hr,
                                    "instagram": f_ig, "facebook": f_fb, "about_story": f_st}.items():
                         con.execute("INSERT INTO site_content(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=EXCLUDED.v", (k_, v_.strip()))
-                    con.commit(); st.success("Saved. Your Contact page and footer are updated.")
+                    con.commit(); _content_all.clear(); st.success("Saved. Your Contact page and footer are updated.")
         st.markdown("**Customer messages**")
         st.dataframe(read_df("SELECT created_at,name,phone,message FROM messages ORDER BY id DESC", con), hide_index=True, use_container_width=True)
     with t7:
@@ -1530,5 +1665,5 @@ else:
 # ============================ FOOTER ============================
 _fp = content("contact_phone")
 st.markdown(f"""<div class="foot"><div><img src="{logo_uri}" alt="A SQUARE"><br>© 2026 A SQUARE</div>
-<div class="fr"><div><a target="_self" href="{url(p='shop')}">Shop</a> · <a target="_self" href="{url(p='about')}">About</a> · <a target="_self" href="{url(p='contact')}">Contact</a> · <a target="_self" href="{url(p='track')}">Track order</a> · <a target="_self" href="{url(p='admin')}">Admin</a></div>
+<div class="fr"><div><a target="_self" href="{url(p='shop')}">Shop</a> · <a target="_self" href="{url(p='about')}">About</a> · <a target="_self" href="{url(p='contact')}">Contact</a> · <a target="_self" href="{url(p='track')}">Track order</a></div>
 {f'<div><a href="tel:+{intl(_fp)}">📞 {esc(_fp)}</a></div>' if _fp else ''}<div class="socs">{socials_html()}</div></div></div>""", unsafe_allow_html=True)
