@@ -678,15 +678,15 @@ h1,h2,h3{font-family:'Space Grotesk',sans-serif!important;letter-spacing:-.5px;c
 @M .pills a.on,@M .pills a:hover{background:var(--green);color:#05140b!important;border-color:var(--green)}
 
 /* ---- category cards ---- */
-.catgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+.catgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
 .cat{position:relative;display:block;aspect-ratio:4/4.6;border:1.5px solid var(--green);border-radius:16px;overflow:hidden;box-shadow:0 0 0 1px rgba(39,209,127,.15);background:var(--bg2)}
 .cat .bgimg{position:absolute;inset:0;background-size:cover;background-position:center;transition:transform .35s}
 .cat:hover .bgimg{transform:scale(1.04)}
 .cat:after{content:"";position:absolute;inset:0;background:linear-gradient(to top,rgba(5,12,8,.92) 0%,rgba(5,12,8,0) 45%)}
 @M .cat{color:var(--text)!important}
-.cat .cap{position:absolute;left:14px;right:14px;bottom:14px;z-index:2;display:flex;align-items:center;gap:12px;font-weight:700;font-size:18px}
-.cat .ci{width:46px;height:46px;border:1.5px solid var(--green);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:20px;background:rgba(8,11,9,.6)}
-.cat .ch{margin-left:auto;width:34px;height:34px;border:1px solid #cfd8d1;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:16px}
+.cat .cap{position:absolute;left:12px;right:12px;bottom:12px;z-index:2;display:flex;align-items:center;gap:10px;font-weight:700;font-size:16px}
+.cat .ci{width:38px;height:38px;flex:none;border:1.5px solid var(--green);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:17px;background:rgba(8,11,9,.6)}
+.cat .ch{margin-left:auto;flex:none;width:28px;height:28px;border:1px solid #cfd8d1;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:16px}
 
 /* ---- trust strip ---- */
 .trust{display:grid;grid-template-columns:repeat(4,1fr);margin-top:34px;padding:22px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);background:linear-gradient(115deg,rgba(39,209,127,.16) 0 4%,transparent 4% 8%,rgba(39,209,127,.08) 8% 10%,transparent 10%)}
