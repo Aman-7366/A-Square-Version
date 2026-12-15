@@ -819,6 +819,86 @@ CSS += """
 [class*="st-key-del"] button:hover{background:#ff5463!important}
 [class*="st-key-del"] button:disabled{background:#3a1d21!important;color:#8a6a6e!important}
 """
+CSS += """
+/* ===================== ANIMATIONS ===================== */
+@keyframes fadeUp{from{opacity:0;translate:0 26px}to{opacity:1;translate:0 0}}
+@keyframes rise{from{opacity:0;translate:0 30px;scale:.97}to{opacity:1;translate:0 0;scale:1}}
+@keyframes kenburns{0%{transform:scale(1.02) translate3d(0,0,0)}100%{transform:scale(1.15) translate3d(-3%,-2%,0)}}
+@keyframes sweep{0%,45%{transform:translateX(-130%) skewX(-18deg)}100%{transform:translateX(420%) skewX(-18deg)}}
+@keyframes glow{0%,100%{box-shadow:0 0 0 0 rgba(39,209,127,.5)}50%{box-shadow:0 0 0 14px rgba(39,209,127,0)}}
+@keyframes run{to{transform:translateX(-50%)}}
+@keyframes badgePop{0%{transform:scale(0)}70%{transform:scale(1.25)}100%{transform:scale(1)}}
+@keyframes beat{0%,100%{transform:scale(1)}50%{transform:scale(1.18)}}
+
+/* ---- hero: slowly drifting image, light sweep, text entrance, glowing button ---- */
+.hero{position:relative;overflow:hidden;isolation:isolate}
+.hero .herobg{position:absolute;inset:-6%;z-index:-2;background-size:cover;background-position:center;animation:kenburns 24s ease-in-out infinite alternate;will-change:transform}
+.hero:before{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(100deg,rgba(8,11,9,.95),rgba(8,11,9,.35))}
+.hero:after{content:"";position:absolute;top:0;bottom:0;left:0;width:30%;z-index:1;pointer-events:none;background:linear-gradient(100deg,transparent,rgba(39,209,127,.13),transparent);animation:sweep 8s ease-in-out infinite}
+.herotx{position:relative;z-index:2}
+.hero h1{animation:fadeUp .9s cubic-bezier(.2,.7,.2,1) both}
+.hero p{animation:fadeUp .9s .15s cubic-bezier(.2,.7,.2,1) both}
+.hero .cta{animation:fadeUp .9s .3s cubic-bezier(.2,.7,.2,1) both,glow 2.4s 1.4s infinite}
+
+/* ---- running product strip ---- */
+.strip{position:relative;overflow:hidden;margin-top:18px;padding:6px 0;-webkit-mask-image:linear-gradient(90deg,transparent,#000 6%,#000 94%,transparent);mask-image:linear-gradient(90deg,transparent,#000 6%,#000 94%,transparent)}
+.strip .tk{display:flex;width:max-content;animation:run 45s linear infinite}
+.strip:hover .tk{animation-play-state:paused}
+.strip .tg{display:flex;gap:14px;padding-right:14px}
+.strip .rn{width:130px;flex:none;display:block;transition:transform .25s}
+.strip .rn:hover{transform:translateY(-5px)}
+.strip .rim{display:block;aspect-ratio:4/5;border-radius:12px;border:1px solid var(--line);background-size:cover;background-position:center;background-color:#16201a;transition:border-color .25s,box-shadow .25s}
+.strip .rn:hover .rim{border-color:var(--green);box-shadow:0 10px 24px rgba(39,209,127,.2)}
+.strip .rn b{display:block;margin-top:6px;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.strip .rn em{font-style:normal;color:var(--green);font-size:12px;font-weight:700}
+@M .strip a{color:var(--text)!important}
+
+/* ---- scroll reveal (pure CSS: plays as items scroll into view) ---- */
+.pcard,.cat,.val,.ccard,.trust>div,.sec,.pagehead{animation:rise .6s cubic-bezier(.2,.7,.2,1) both}
+@supports not (animation-timeline:view()){
+  .pgrid .pcard:nth-child(4n+2),.catgrid .cat:nth-child(4n+2){animation-delay:.07s}
+  .pgrid .pcard:nth-child(4n+3),.catgrid .cat:nth-child(4n+3){animation-delay:.14s}
+  .pgrid .pcard:nth-child(4n+4),.catgrid .cat:nth-child(4n+4){animation-delay:.21s}
+}
+@supports (animation-timeline:view()){
+  .pcard,.cat,.val,.ccard,.trust>div,.sec,.pagehead{animation:rise linear both;animation-timeline:view();animation-range:entry 0% entry 60%}
+}
+
+/* ---- hover / press interactions ---- */
+.pcard,.cat{transition:transform .3s cubic-bezier(.2,.7,.2,1),box-shadow .3s,border-color .3s}
+.pcard:hover{transform:translateY(-6px);box-shadow:0 16px 34px rgba(39,209,127,.16);border-color:#2f6a4a}
+.cat:hover{transform:translateY(-6px);box-shadow:0 18px 40px rgba(39,209,127,.24)}
+.cat .ch{transition:transform .25s,background .25s,color .25s,border-color .25s}
+.cat:hover .ch{transform:translateX(4px);background:var(--green);color:#05140b;border-color:var(--green)}
+.pcard .w{transition:transform .2s,background .2s}.pcard .w:hover{transform:scale(1.18)}.pcard .w.on{animation:beat 1.8s ease-in-out infinite}
+.hdr>a>img{transition:transform .3s}.hdr>a>img:hover{transform:scale(1.05)}
+.ic svg{transition:transform .25s}.ic:hover svg,.cartlink:hover .ic svg{transform:scale(1.14) rotate(-6deg)}
+.avatar{transition:transform .25s,border-color .25s}.avatar:hover{transform:scale(1.08);border-color:var(--green)}
+.badge{animation:badgePop .5s cubic-bezier(.3,1.5,.5,1) both}
+.pnav>a{transition:transform .2s,color .2s}.pnav>a:hover{transform:translateY(-1px)}
+.cta{transition:transform .2s,box-shadow .2s,background .2s}.cta:hover{transform:translateY(-2px);box-shadow:0 10px 24px rgba(39,209,127,.35)}.cta:active{transform:scale(.97)}
+div.stButton>button,div.stFormSubmitButton>button{transition:transform .15s,box-shadow .2s,background .2s}
+div.stButton>button:hover,div.stFormSubmitButton>button:hover{transform:translateY(-1px);box-shadow:0 8px 20px rgba(39,209,127,.28)}
+div.stButton>button:active,div.stFormSubmitButton>button:active{transform:scale(.97)}
+.val,.ccard{transition:transform .3s,border-color .3s,box-shadow .3s}
+.val:hover,.ccard:hover{transform:translateY(-4px);border-color:#2f6a4a;box-shadow:0 14px 30px rgba(39,209,127,.12)}
+.soc{transition:transform .2s}
+
+/* ---- add to cart: flying product + pop-up ---- */
+.sqchip{position:fixed;z-index:999998;width:64px;height:64px;border-radius:50%;background-size:cover;background-position:center;background-color:#27D17F;border:2px solid #27D17F;box-shadow:0 10px 30px rgba(39,209,127,.5);pointer-events:none}
+.sqtoast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,30px);opacity:0;pointer-events:none;z-index:999999;display:flex;align-items:center;gap:12px;background:#0f1a15;border:1px solid #27D17F;border-radius:16px;padding:12px 14px 12px 12px;box-shadow:0 18px 50px rgba(0,0,0,.55),0 0 0 4px rgba(39,209,127,.12);color:#F8FAF8;font:600 14px 'DM Sans',Arial,sans-serif;max-width:92vw;transition:transform .45s cubic-bezier(.2,1.25,.3,1),opacity .3s}
+.sqtoast.on{transform:translate(-50%,0);opacity:1;pointer-events:auto}
+.sqtoast .tic{flex:none;width:38px;height:38px;border-radius:50%;background:#27D17F;display:flex;align-items:center;justify-content:center}
+.sqtoast .tic svg{width:20px;height:20px;stroke:#05140b;fill:none;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+.sqtoast small{display:block;color:#9AA69E;font-weight:500;font-size:12px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sqtoast a{margin-left:6px;background:#27D17F;color:#05140b!important;padding:9px 14px;border-radius:10px;font-weight:700;text-decoration:none!important;white-space:nowrap}
+.sqtoast a:hover{background:#53e99c}
+
+/* respect people who turn motion off in their system settings */
+@media (prefers-reduced-motion:reduce){
+  .hero .herobg,.hero:after,.hero h1,.hero p,.hero .cta,.strip .tk,.pcard,.cat,.val,.ccard,.trust>div,.sec,.pagehead,.badge,.pcard .w.on{animation:none!important}
+}
+"""
 CSS = CSS.replace("@M ", '.stApp [data-testid="stMarkdownContainer"] ').replace("@SEARCH", SEARCH_ICON)
 st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
 
@@ -1083,9 +1163,15 @@ def cancel_ui(o, customer_id=None, phone=None):
 
 # ============================ PAGES ============================
 if page == "home":
-    st.markdown(f"""<div class="hero" style="background-image:linear-gradient(100deg,rgba(8,11,9,.95),rgba(8,11,9,.35)),url('{esc(img_src(content('hero_image')))}')">
-<h1>{esc(content('hero_title'))}</h1><p>{esc(content('hero_text'))}</p>
-<a target="_self" class="cta" href="{url(p='shop')}">EXPLORE COLLECTION</a></div>""", unsafe_allow_html=True)
+    st.markdown(f"""<div class="hero"><div class="herobg" style="background-image:url('{esc(img_src(content('hero_image')))}')"></div>
+<div class="herotx"><h1>{esc(content('hero_title'))}</h1><p>{esc(content('hero_text'))}</p>
+<a target="_self" class="cta" href="{url(p='shop')}">EXPLORE COLLECTION</a></div></div>""", unsafe_allow_html=True)
+    # running strip of product photos (only products whose image is a normal web URL, to keep the page light)
+    _sp = [p for p in catalog if str(img_src(p["images_l"][0])).startswith("http")]
+    if len(_sp) >= 4:
+        _it = (_sp * (-(-10 // len(_sp))))[:20]
+        _g = "".join(f'<a target="_self" class="rn" href="{url(p="product", id=p["id"])}"><span class="rim" style="{bg(p["images_l"][0])}"></span><b>{esc(p["name"])}</b><em>{money(p["price"])}</em></a>' for p in _it)
+        st.markdown(f'<div class="strip"><div class="tk"><div class="tg">{_g}</div><div class="tg">{_g}</div></div></div>', unsafe_allow_html=True)
     U = "https://images.unsplash.com/"
     cats = [("T-Shirts", "photo-1521572163474-6864f9cf17ab", "👕"), ("Hoodies", "photo-1556821840-3a63f95609a7", "🧥"), ("Shirts", "photo-1598033129183-c4f50c736f10", "👔"),
             ("Bottomwear", "photo-1515886657613-9f3515b0c78f", "👖"), ("Jeans", "photo-1542272604-787c3835535d", "👖"), ("Accessories", "photo-1553062407-98eeb64c6a62", "🎒"),
@@ -1180,16 +1266,23 @@ elif page == "product":
         st.caption(f"{'In stock' if p['stock'] > 0 else 'Out of stock'}  ·  Delivery in 4–7 days  ·  Easy returns and exchanges")
         if st.button("ADD TO CART", use_container_width=True, disabled=p["stock"] <= 0):
             if not size or not color: st.error("Select a size and a colour first.")
-            elif not once(f"add_{p['id']}_{size}_{color}", 5): go("cart")
+            elif not once(f"add_{p['id']}_{size}_{color}", 5): pass   # repeated click: ignore
             else:
                 con = db()
                 have = con.execute("SELECT COALESCE(SUM(qty),0) FROM carts WHERE sid=? AND product_id=? AND size=? AND color=?", (OWNER, p["id"], size, color)).fetchone()[0]
                 if have + qty > p["stock"]: st.error(f"Only {p['stock']} available.")
                 else:
                     con.execute("""INSERT INTO carts VALUES(?,?,?,?,?) ON CONFLICT(sid,product_id,size,color) DO UPDATE SET qty=carts.qty+EXCLUDED.qty""", (OWNER, p["id"], size, color, int(qty)))
-                    con.commit(); con.close(); go("cart")
+                    con.commit(); con.close()
+                    _im = img_src(p["images_l"][0])
+                    st.session_state["_added"] = {"name": p["name"], "img": _im if _im.startswith("http") else ""}
+                    st.rerun()
                 con.close()
         st.markdown(f'<a target="_self" class="cta ghost" href="{url(p="shop", wish=p["id"])}">♡ Wishlist</a>', unsafe_allow_html=True)
+        _added = st.session_state.pop("_added", None)
+        if _added:
+            _d = json.dumps({"name": _added["name"], "img": _added["img"], "cart": url(p="cart")}).replace("</", "<\\/")
+            components.html("<script>(function(n){var P=window.parent;function go(){if(P.__sqFly){P.__sqFly(" + _d + ")}else if(n<40){n++;setTimeout(go,100)}}go()})(0)</script><!--" + str(time.time()) + "-->", height=0)
 
 elif page == "wishlist":
     st.markdown("<h1 style='margin-top:18px'>Wishlist</h1>", unsafe_allow_html=True)
@@ -1667,3 +1760,61 @@ _fp = content("contact_phone")
 st.markdown(f"""<div class="foot"><div><img src="{logo_uri}" alt="A SQUARE"><br>© 2026 A SQUARE</div>
 <div class="fr"><div><a target="_self" href="{url(p='shop')}">Shop</a> · <a target="_self" href="{url(p='about')}">About</a> · <a target="_self" href="{url(p='contact')}">Contact</a> · <a target="_self" href="{url(p='track')}">Track order</a></div>
 {f'<div><a href="tel:+{intl(_fp)}">📞 {esc(_fp)}</a></div>' if _fp else ''}<div class="socs">{socials_html()}</div></div></div>""", unsafe_allow_html=True)
+
+# ---- animation helper: fly the product into the cart, then show a pop-up ----
+FX_JS = r"""<script>
+function sqFx(){
+  var D=document,W=window;
+  function q(s){return D.querySelector(s);}
+  function seen(el){if(!el){return false;}var r=el.getBoundingClientRect();return r.width>0&&r.bottom>8&&r.top<W.innerHeight-8&&r.right>0&&r.left<W.innerWidth;}
+  function mid(el){var r=el.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};}
+  function addBtn(){var b=D.querySelectorAll("button");for(var i=0;i<b.length;i++){if(/add to cart/i.test(b[i].textContent||"")){return b[i];}}return null;}
+  W.__sqFly=function(d){
+    try{
+      var old=D.querySelector(".sqtoast");if(old){old.remove();}
+      var t=D.createElement("div");t.className="sqtoast";
+      var ic=D.createElement("span");ic.className="tic";ic.innerHTML='<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+      var tx=D.createElement("span"),b=D.createElement("b"),sm=D.createElement("small");
+      b.textContent="Added to cart";sm.textContent=d.name||"";tx.appendChild(b);tx.appendChild(sm);
+      var a=D.createElement("a");a.textContent="VIEW CART";a.href=d.cart;a.target="_self";
+      t.appendChild(ic);t.appendChild(tx);t.appendChild(a);D.body.appendChild(t);
+      var hdr=q(".cartlink .ic"),useHdr=seen(hdr),tgt;
+      if(useHdr){tgt=mid(hdr);}else{var r=ic.getBoundingClientRect();tgt={x:r.left+r.width/2,y:r.top+r.height/2-30};}
+      var btn=addBtn(),s=btn?mid(btn):{x:W.innerWidth/2,y:W.innerHeight*0.6};
+      var chip=D.createElement("div");chip.className="sqchip";
+      if(d.img){chip.style.backgroundImage="url('"+String(d.img).replace(/'/g,"%27")+"')";}
+      chip.style.left=(s.x-32)+"px";chip.style.top=(s.y-32)+"px";D.body.appendChild(chip);
+      var dx=tgt.x-s.x,dy=tgt.y-s.y,done=false;
+      function land(){
+        if(done){return;}done=true;
+        try{chip.remove();}catch(e){}
+        t.classList.add("on");
+        try{
+          if(useHdr&&hdr.animate){hdr.animate([{transform:"scale(1)"},{transform:"scale(1.4) rotate(-10deg)"},{transform:"scale(1)"}],{duration:450});}
+          var bd=q(".cartlink .badge");if(bd&&bd.animate){bd.animate([{transform:"scale(1)"},{transform:"scale(1.8)"},{transform:"scale(1)"}],{duration:500});}
+        }catch(e){}
+        setTimeout(function(){t.classList.remove("on");setTimeout(function(){try{t.remove();}catch(e){}},500);},4500);
+      }
+      if(chip.animate){
+        var an=chip.animate([
+          {transform:"translate(0,0) scale(1)",opacity:1,offset:0},
+          {transform:"translate("+(dx*0.4)+"px,"+(dy*0.35-90)+"px) scale(.85)",opacity:1,offset:0.45},
+          {transform:"translate("+dx+"px,"+dy+"px) scale(.28)",opacity:0.9,offset:1}
+        ],{duration:850,easing:"cubic-bezier(.45,.05,.35,1)",fill:"forwards"});
+        an.onfinish=land;setTimeout(land,1400);
+      }else{land();}
+    }catch(e){}
+  };
+}
+(function(){
+  try{
+    var P=window.parent;
+    if(P.__sqFxInit){return;}
+    P.__sqFxInit=true;
+    var s=P.document.createElement("script");
+    s.textContent="("+sqFx.toString()+")();";
+    P.document.head.appendChild(s);
+  }catch(e){}
+})();
+</script>"""
+components.html(FX_JS, height=0)
