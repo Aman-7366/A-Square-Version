@@ -69,15 +69,24 @@ class PgCursor:
         self.columns = [d[0] for d in cursor.description] if cursor.description else []
 
     def fetchone(self):
-        row = self._cursor.fetchone()
-        return HybridRow(row) if row is not None else None
+        try:
+            row = self._cursor.fetchone()
+            return HybridRow(row) if row is not None else None
+        finally:
+            self._cursor.close()
 
     def fetchall(self):
-        return [HybridRow(row) for row in self._cursor.fetchall()]
+        try:
+            return [HybridRow(row) for row in self._cursor.fetchall()]
+        finally:
+            self._cursor.close()
 
     def __iter__(self):
-        for row in self._cursor:
-            yield HybridRow(row)
+        try:
+            for row in self._cursor:
+                yield HybridRow(row)
+        finally:
+            self._cursor.close()
 
 
 class PgConnection:
@@ -91,7 +100,10 @@ class PgConnection:
         sql = sql.replace("?", "%s")
         cur = self.raw.cursor(cursor_factory=RealDictCursor)
         cur.execute(sql, params or ())
-        return PgCursor(cur)
+        wrapped = PgCursor(cur)
+        if cur.description is None:  # DML/transaction statements have no result set.
+            cur.close()
+        return wrapped
 
     def commit(self):
         self.raw.commit()
@@ -182,10 +194,13 @@ def img_src(path):
     except OSError: pass
     return PLACEHOLDER
 
+def _css_url(value):
+    """Escape a URL for a quoted CSS url() value."""
+    return str(value).replace("\\", "%5C").replace('"', "%22").replace("'", "%27").replace("\n", "").replace("\r", "")
+
 def bg(path, extra=""):
-    """CSS background with a built-in fallback: if the real image fails to load the
-    placeholder layer underneath shows instead of a broken-image icon."""
-    return f"{extra}background-image:url('{esc(img_src(path))}'),url('{PLACEHOLDER}')"
+    """CSS background with a built-in fallback if the real image fails to load."""
+    return f'{extra}background-image:url("{_css_url(img_src(path))}"),url("{PLACEHOLDER}")'
 
 def cat_image(cat, default):
     for ext in ("jpg", "jpeg", "png", "webp"):
@@ -249,11 +264,20 @@ def socials_html():
 def load_catalog(_v=0):
     con = db(); rows = [dict(r) for r in con.execute("SELECT * FROM products WHERE active=1 ORDER BY featured DESC,id DESC")]; con.close()
     for p in rows:
-        p["sizes_l"] = [s.strip() for s in (p["sizes"] or "").split(",") if s.strip()]
-        p["colors_l"] = [c.strip() for c in (p["colors"] or p["color"] or "").split(",") if c.strip()]
-        try: p["images_l"] = json.loads(p["images"]) or [p["image"]]
-        except Exception: p["images_l"] = [p["image"]]
-        p["disc"] = round((1 - p["price"] / p["mrp"]) * 100) if p["mrp"] and p["mrp"] > p["price"] else 0
+        p["sizes_l"] = [v.strip() for v in str(p.get("sizes") or "").split(",") if v.strip()]
+        p["colors_l"] = [v.strip() for v in str(p.get("colors") or p.get("color") or "").split(",") if v.strip()]
+        try:
+            parsed = json.loads(p.get("images") or "[]")
+            if isinstance(parsed, str): parsed = [parsed]
+            p["images_l"] = [v for v in parsed if isinstance(v, str) and v.strip()] if isinstance(parsed, list) else []
+        except (TypeError, ValueError):
+            p["images_l"] = []
+        if not p["images_l"] and p.get("image"):
+            p["images_l"] = [p["image"]]
+        p["price"] = float(p.get("price") or 0)
+        p["mrp"] = float(p.get("mrp") or 0)
+        p["stock"] = int(p.get("stock") or 0)
+        p["disc"] = round((1 - p["price"] / p["mrp"]) * 100) if p["mrp"] > p["price"] > 0 else 0
     return rows
 
 # ============================ PRODUCT IMAGE SLIDER ============================
@@ -342,38 +366,38 @@ ADMIN_ID = _secret("ASQUARE_ADMIN_ID", "admin").strip()
 ADMIN_PW = _secret("ASQUARE_ADMIN_PASSWORD")
 
 @st.cache_resource(show_spinner=False)
-def ensure_schema():
-    """Creates the account tables in your Supabase database the first time the app runs (safe to run again)."""
+def verify_schema():
+    """Check the account schema without changing the user's Supabase database."""
+    required = {
+        "customers": {"id", "name", "email", "phone", "password_hash", "created_at", "last_login", "avatar_url"},
+        "auth_sessions": {"sid", "role", "customer_id", "expires_at"},
+        "login_attempts": {"k", "fails", "locked_until"},
+        "password_resets": {"email", "code_hash", "expires_at", "tries", "sent_at"},
+        "orders": {"customer_id", "cancel_reason", "cancelled_at"},
+    }
     con = db()
     try:
-        for stmt in (
-            """CREATE TABLE IF NOT EXISTS customers(
-                id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, phone TEXT,
-                password_hash TEXT NOT NULL, created_at TEXT, last_login TEXT)""",
-            """CREATE TABLE IF NOT EXISTS auth_sessions(
-                sid TEXT NOT NULL, role TEXT NOT NULL, customer_id BIGINT, expires_at TIMESTAMPTZ NOT NULL, PRIMARY KEY(sid, role))""",
-            """CREATE TABLE IF NOT EXISTS login_attempts(k TEXT PRIMARY KEY, fails INT NOT NULL DEFAULT 0, locked_until TIMESTAMPTZ)""",
-            """CREATE TABLE IF NOT EXISTS password_resets(email TEXT PRIMARY KEY, code_hash TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
-                tries INT NOT NULL DEFAULT 0, sent_at TIMESTAMPTZ NOT NULL DEFAULT now())""",
-            "ALTER TABLE password_resets ENABLE ROW LEVEL SECURITY",
-            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_id BIGINT",
-            "ALTER TABLE customers ADD COLUMN IF NOT EXISTS avatar_url TEXT",
-            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason TEXT",
-            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancelled_at TEXT",
-            # keep password hashes and sessions private: Supabase's public API cannot read these tables
-            "ALTER TABLE customers ENABLE ROW LEVEL SECURITY",
-            "ALTER TABLE auth_sessions ENABLE ROW LEVEL SECURITY",
-            "ALTER TABLE login_attempts ENABLE ROW LEVEL SECURITY",
-        ):
-            con.execute(stmt)
-        con.commit()
-    except Exception:
-        con.rollback(); raise
+        missing = {}
+        for table, expected in required.items():
+            found = {r["column_name"] for r in con.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=?", (table,)
+            ).fetchall()}
+            if not found:
+                missing[table] = sorted(expected)
+            elif expected - found:
+                missing[table] = sorted(expected - found)
     finally:
         con.close()
+    if missing:
+        details = "; ".join(f"{table}: {', '.join(cols)}" for table, cols in missing.items())
+        raise RuntimeError(
+            "A SQUARE account database migration is required before the app can start. "
+            "Run account_schema_migration.sql in Supabase SQL Editor, then restart the app. "
+            f"Missing schema items: {details}"
+        )
     return True
 
-ensure_schema()
+verify_schema()
 
 def hash_pw(pw):
     salt, it = _secrets.token_hex(16), 240_000
@@ -400,6 +424,13 @@ def note_fail(key):
 
 def clear_fails(key):
     con = db(); con.execute("DELETE FROM login_attempts WHERE k=?", (key,)); con.commit(); con.close()
+
+def rotate_sid():
+    """Replace the public guest/cart identifier before creating an authenticated session."""
+    global SID
+    SID = uuid.uuid4().hex
+    qp["sid"] = SID
+
 
 def start_session(role, customer_id=None):
     con = db()
@@ -546,13 +577,13 @@ def do_login(ident, pw):
     if ADMIN_PW and ident == ADMIN_ID.lower():
         if is_locked("admin"): return f"Too many wrong attempts. Try again in {LOCK_MIN} minutes."
         if hmac.compare_digest(pw.encode(), ADMIN_PW.encode()):
-            clear_fails("admin"); start_session("admin"); st.session_state["_to"] = "admin"; return None
+            clear_fails("admin"); rotate_sid(); start_session("admin"); st.session_state["_to"] = "admin"; return None
         note_fail("admin"); return "Incorrect ID or password."
     key = "c:" + ident
     if is_locked(key): return f"Too many wrong attempts. Try again in {LOCK_MIN} minutes."
     con = db(); c = con.execute("SELECT id,password_hash FROM customers WHERE email=?", (ident,)).fetchone(); con.close()
     if c and check_pw(pw, c["password_hash"]):
-        clear_fails(key); start_session("customer", c["id"]); merge_guest_into(c["id"])
+        clear_fails(key); merge_guest_into(c["id"]); rotate_sid(); start_session("customer", c["id"])
         con = db(); con.execute("UPDATE customers SET last_login=? WHERE id=?", (datetime.now().isoformat(), c["id"])); con.commit(); con.close()
         st.session_state["_to"] = "account"; return None
     note_fail(key); return "Incorrect email or password."
@@ -574,7 +605,7 @@ def do_signup(name, email, phone, pw, pw2):
     except Exception:
         con.rollback(); con.close(); return "Could not create the account. Please try again."
     con.close()
-    start_session("customer", cid); merge_guest_into(cid)
+    merge_guest_into(cid); rotate_sid(); start_session("customer", cid)
     st.session_state["_to"] = "account"; return None
 
 
@@ -617,7 +648,7 @@ CSS = """
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&family=Poppins:wght@500;600;700&display=swap');
 :root{--bg:#080B09;--bg2:#111713;--green:#27D17F;--red:#ED3545;--text:#F8FAF8;--muted:#9AA69E;--line:#26332B}
 .stApp{background:radial-gradient(1200px 500px at 50% 18%,rgba(39,209,127,.10),transparent 60%),#080B09;color:var(--text);font-family:'DM Sans',sans-serif}
-[data-testid="stHeader"],[data-testid="stToolbar"]{display:none}
+[data-testid="stHeader"],[data-testid="stToolbar"],[data-testid="stFooter"]{display:none!important}
 .block-container{max-width:1280px;padding:0 1rem 2rem!important}
 h1,h2,h3{font-family:'Space Grotesk',sans-serif!important;letter-spacing:-.5px;color:var(--text)}
 
@@ -754,7 +785,7 @@ input,textarea,[data-baseweb="select"]>div{background-color:var(--bg2)!important
 .ship{height:8px;background:var(--line);border-radius:9px;overflow:hidden;margin:6px 0}.ship i{display:block;height:100%;background:var(--green)}
 
 @media(max-width:900px){.pnav{order:5;width:100%;overflow-x:auto}.catgrid{grid-template-columns:repeat(3,1fr)}.pgrid{grid-template-columns:repeat(3,minmax(0,1fr))}.trust{grid-template-columns:repeat(2,1fr);row-gap:18px}.trust>div:nth-child(3){border:0}}
-@media(max-width:600px){.catgrid{grid-template-columns:repeat(2,1fr);gap:12px}.pgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.cat .cap{font-size:14px;gap:8px}.cat .ci{width:34px;height:34px;font-size:15px}.cat .ch{display:none}.hero{padding:36px 6%;min-height:300px}.hdr>a>img{height:44px}}
+@media(max-width:600px){.catgrid{grid-template-columns:repeat(2,1fr);gap:12px}.pgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.cat .cap{font-size:14px;gap:8px}.cat .ci{width:34px;height:34px;font-size:15px}.cat .ch{display:none}.hero{padding:36px 6%;min-height:300px}.hdr{gap:12px}.hdr>a>img{height:44px}.hdr form{order:4;flex:1 1 100%;min-width:0}.icons{margin-left:auto;gap:10px}.block-container{padding-left:.75rem!important;padding-right:.75rem!important}.stDataFrame{max-width:100%;overflow-x:auto}}
 """
 CSS += """
 /* ===== READABILITY FIXES ===== */
@@ -1120,7 +1151,7 @@ def restock(con, o):
     for it in order_items(o):
         if it.get("pid") is not None:
             con.execute("UPDATE products SET stock=stock+? WHERE id=?", (int(it.get("qty", 1) or 1), it["pid"]))
-    if o["coupon"] and float(o["discount"] or 0) > 0:
+    if o.get("coupon"):
         con.execute("UPDATE coupons SET used=GREATEST(used-1,0) WHERE code=?", (o["coupon"],))
 
 def cancel_order(oid, reason, customer_id=None, phone=None):
@@ -1183,13 +1214,13 @@ if page == "home":
     st.markdown(f"""<div class="pagehead"><div><h2>Shop by <span>category</span></h2><div class="rule"><i></i>Find your next favourite fit.</div></div><div class="pills">{pills}</div></div>
 <div class="catgrid">{tiles}</div>""", unsafe_allow_html=True)
     st.markdown(f"""<div class="trust"><div><span class="ti">🚚</span><p style="margin:0"><b>Free Shipping</b><span>On Orders Above {money(FREE_SHIP_AT)}</span></p></div>
-<div><span class="ti">🛡</span><p style="margin:0"><b>Secure Payments</b><span>UPI + COD</span></p></div>
+<div><span class="ti">🛡</span><p style="margin:0"><b>Cash on Delivery</b><span>Online payments coming soon</span></p></div>
 <div><span class="ti">↩</span><p style="margin:0"><b>Easy Returns</b><span>Within 7 Days</span></p></div>
-<div><span class="ti">🎧</span><p style="margin:0"><b>24/7 Support</b><span>We're Here to Help</span></p></div></div>""", unsafe_allow_html=True)
+<div><span class="ti">🎧</span><p style="margin:0"><b>Customer Support</b><span>We're here to help</span></p></div></div>""", unsafe_allow_html=True)
     section("Trending now", "The pieces everyone will be talking about."); grid([p for p in catalog if p["featured"]][:HOME_MAX])
     section("New arrivals"); grid([p for p in catalog if p["is_new"]][:HOME_MAX])
     section("Best sellers"); grid([p for p in catalog if p["is_best"]][:HOME_MAX])
-    section("Exclusive offers", "Coupons apply automatically at checkout when you enter the code.")
+    section("Exclusive offers", "Enter an active coupon code in your cart to apply the offer.")
     st.markdown(f"<div class='box'><b>SQUARE10</b> &nbsp;10% off orders above ₹499 (max ₹300). Free shipping above {money(FREE_SHIP_AT)}.</div>", unsafe_allow_html=True)
     section("Brand story")
     st.markdown("<div class='box'>A SQUARE is affordable everyday fashion with a streetwear edge. We make clothes that fit your day and your identity.</div>", unsafe_allow_html=True)
@@ -1336,8 +1367,8 @@ elif page == "checkout":
         st.markdown(f"**Payable: {money(total)}**")
         go_btn = st.form_submit_button("PLACE ORDER", use_container_width=True)
     if go_btn:
-        if not (name.strip() and a1.strip() and a2.strip() and city.strip() and state.strip()) or not re.fullmatch(r"[6-9]\d{9}", phone) or not re.fullmatch(r"\d{6}", pin):
-            st.error("Enter your name, a valid 10-digit mobile number, a 6-digit PIN code and the full address.")
+        if not (name.strip() and a1.strip() and a2.strip() and city.strip() and state.strip()) or not re.fullmatch(r"[6-9]\d{9}", phone) or not re.fullmatch(r"\d{6}", pin) or (email.strip() and not re.fullmatch(EMAIL_RE, email.strip())):
+            st.error("Enter your name, a valid 10-digit mobile number, a valid optional email, a 6-digit PIN code and the full address.")
         elif pay.startswith("UPI"):
             st.warning("Online payment is not connected yet. Choose Cash on Delivery for now.")
         elif not once("place_order", 10):
@@ -1349,11 +1380,19 @@ elif page == "checkout":
                 for r in rows:
                     if con.execute("UPDATE products SET stock=stock-? WHERE id=? AND stock>=?", (r["qty"], r["pid"], r["qty"])).rowcount == 0:
                         raise ValueError(f"{r['name']} no longer has enough stock.")
-                sub, disc, ship, total, _ = totals(rows, code)
-                if code and disc: con.execute("UPDATE coupons SET used=used+1 WHERE code=?", (code,))
+                sub, disc, ship, total, coupon_msg = totals(rows, code)
+                coupon_applied = bool(code and (disc > 0 or coupon_msg == "Free shipping applied."))
+                applied_code = code if coupon_applied else None
+                if coupon_applied:
+                    today = date.today().isoformat()
+                    used = con.execute("""UPDATE coupons SET used=used+1 WHERE code=? AND active=1
+                        AND (starts IS NULL OR starts<=?) AND (expires IS NULL OR expires>=?)
+                        AND (usage_limit IS NULL OR used<usage_limit)""", (code, today, today)).rowcount
+                    if not used:
+                        raise ValueError("This coupon is no longer available. Please review your cart and try again.")
                 con.execute("""INSERT INTO orders(id,created_at,customer,phone,email,address,items,subtotal,discount,shipping,total,payment,status,payment_status,coupon,customer_id)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (oid, datetime.now().strftime("%d %b %Y, %I:%M %p"), name.strip(), phone, email.strip(),
-                    f"{a1}, {a2}, {city}, {state} - {pin}. {note}", json.dumps(rows), sub, disc, ship, total, "Cash on Delivery", "Order Placed", "COD Pending", code, USER["id"] if USER else None))
+                    f"{a1}, {a2}, {city}, {state} - {pin}. {note}", json.dumps(rows), sub, disc, ship, total, "Cash on Delivery", "Order Placed", "COD Pending", applied_code, USER["id"] if USER else None))
                 con.execute("DELETE FROM carts WHERE sid=?", (OWNER,)); con.commit()
                 st.session_state["coupon"] = ""; load_catalog.clear(); con.close(); go("success", o=oid)
             except ValueError as e:
@@ -1368,7 +1407,22 @@ elif page == "track":
     st.markdown("<h1 style='margin-top:18px'>Track your order</h1>", unsafe_allow_html=True)
     if st.session_state.get("flash"): st.success(st.session_state.pop("flash"))
     o = st.text_input("Order number").strip().upper(); ph = st.text_input("Registered mobile number").strip()
-    if st.button("TRACK"): st.session_state["trk"] = (o, ph)
+    if st.button("TRACK"):
+        if not re.fullmatch(r"[A-Z0-9-]{6,32}", o) or not re.fullmatch(r"[6-9]\d{9}", ph):
+            st.session_state["trk_error"] = "Enter a valid order number and registered 10-digit mobile number."
+            st.session_state.pop("trk", None)
+        else:
+            track_key = "track:" + hashlib.sha256(ph.encode()).hexdigest()
+            if is_locked(track_key):
+                st.session_state["trk_error"] = "Too many attempts for this mobile number. Please try again in 10 minutes."
+                st.session_state.pop("trk", None)
+            else:
+                con = db(); match = con.execute("SELECT 1 FROM orders WHERE id=? AND phone=?", (o, ph)).fetchone(); con.close()
+                if match:
+                    clear_fails(track_key); st.session_state["trk"] = (o, ph); st.session_state.pop("trk_error", None)
+                else:
+                    note_fail(track_key); st.session_state["trk_error"] = "No order matches those details."; st.session_state.pop("trk", None)
+    if st.session_state.get("trk_error"): st.error(st.session_state.pop("trk_error"))
     trk = st.session_state.get("trk")
     if trk:
         con = db(); r = con.execute("SELECT * FROM orders WHERE id=? AND phone=?", trk).fetchone(); con.close()
@@ -1389,7 +1443,7 @@ elif page == "about":
 <div class="val"><div class="vi">↩</div><b>Easy returns</b><span>Not the right fit? Returns and exchanges within 7 days.</span></div></div>""", unsafe_allow_html=True)
     section("Shop with confidence")
     st.markdown(f"""<div class="trust"><div><span class="ti">🚚</span><p style="margin:0"><b>Delivery in 4–7 days</b><span>Across India</span></p></div>
-<div><span class="ti">🛡</span><p style="margin:0"><b>Pay your way</b><span>UPI + Cash on Delivery</span></p></div>
+<div><span class="ti">🛡</span><p style="margin:0"><b>Cash on Delivery</b><span>Online payments coming soon</span></p></div>
 <div><span class="ti">↩</span><p style="margin:0"><b>7-day returns</b><span>Easy exchanges</span></p></div>
 <div><span class="ti">💬</span><p style="margin:0"><b>Real support</b><span>Chat with us on WhatsApp</span></p></div></div>""", unsafe_allow_html=True)
     sl = socials_html()
@@ -1423,7 +1477,7 @@ elif page == "contact":
     for q_, a_ in [("How long does delivery take?", "Orders usually arrive in 4–7 days."),
                    ("What is the shipping charge?", f"Shipping is {money(SHIP_FEE)}, and free on orders above {money(FREE_SHIP_AT)}."),
                    ("Can I return or exchange an item?", "Yes. Returns and exchanges are accepted within 7 days of delivery."),
-                   ("How can I pay?", "Cash on Delivery today. UPI is coming soon."),
+                   ("How can I pay?", "Cash on Delivery is currently available. Online payments are coming soon."),
                    ("Where is my order?", "Use Track Order in the top bar with your order number and mobile number.")]:
         with st.expander(q_): st.write(a_)
 
@@ -1506,7 +1560,9 @@ elif page == "account":
                     elif len(n1) < 8: st.error("New password must be at least 8 characters.")
                     elif n1 != n2: st.error("The two new passwords do not match.")
                     else:
-                        con.execute("UPDATE customers SET password_hash=? WHERE id=?", (hash_pw(n1), USER["id"])); con.commit(); st.success("Password updated.")
+                        con.execute("UPDATE customers SET password_hash=? WHERE id=?", (hash_pw(n1), USER["id"]))
+                        con.execute("DELETE FROM auth_sessions WHERE customer_id=? AND sid<>?", (USER["id"], SID))
+                        con.commit(); st.success("Password updated. Other signed-in devices have been logged out.")
                     con.close()
         section("My orders")
         con = db()
@@ -1691,13 +1747,24 @@ elif page == "admin":
         st.dataframe(od, hide_index=True, use_container_width=True)
         if not od.empty:
             oid = st.selectbox("Order", od["id"].tolist())
-            stt = st.selectbox("Order status", ["Order Placed", "Confirmed", "Processing", "Packed", "Shipped", "Out for Delivery", "Delivered", "Cancelled", "Return Requested", "Returned / Refunded"])
-            ps = st.selectbox("Payment status", ["Pending", "Paid", "Failed", "Refunded", "Refund Pending", "COD Pending", "COD Collected", "Cancelled"])
+            current_order = con.execute("SELECT status,payment_status FROM orders WHERE id=?", (oid,)).fetchone()
+            status_options = ["Order Placed", "Confirmed", "Processing", "Packed", "Shipped", "Out for Delivery", "Delivered", "Cancelled", "Return Requested", "Returned / Refunded"]
+            payment_options = ["Pending", "Paid", "Failed", "Refunded", "Refund Pending", "COD Pending", "COD Collected", "Cancelled"]
+            current_status = current_order["status"] if current_order and current_order["status"] in status_options else "Order Placed"
+            current_payment = current_order["payment_status"] if current_order and current_order["payment_status"] in payment_options else "Pending"
+            stt = st.selectbox("Order status", status_options, index=status_options.index(current_status))
+            ps = st.selectbox("Payment status", payment_options, index=payment_options.index(current_payment))
             if st.button("UPDATE ORDER"):
-                prev = con.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
-                con.execute("UPDATE orders SET status=?,payment_status=? WHERE id=?", (stt, ps, oid))
-                if prev and prev["status"] != "Cancelled" and stt == "Cancelled": restock(con, prev); load_catalog.clear()
-                con.commit(); st.success("Updated.")
+                prev = con.execute("SELECT * FROM orders WHERE id=? FOR UPDATE", (oid,)).fetchone()
+                if prev and prev["status"] == "Cancelled" and stt != "Cancelled":
+                    st.error("A cancelled order cannot be reopened here. Create a new order if the customer still wants the items.")
+                elif prev and stt == "Cancelled" and prev["status"] not in CANCELLABLE and prev["status"] != "Cancelled":
+                    st.error("Only orders not yet packed can be cancelled here. For shipped or delivered orders, use the return workflow.")
+                else:
+                    con.execute("UPDATE orders SET status=?,payment_status=? WHERE id=?", (stt, ps, oid))
+                    if prev and prev["status"] != "Cancelled" and stt == "Cancelled":
+                        restock(con, prev); load_catalog.clear()
+                    con.commit(); st.success("Updated.")
     with t4:
         st.dataframe(read_df("SELECT * FROM coupons", con), hide_index=True, use_container_width=True)
         with st.form("cp"):
